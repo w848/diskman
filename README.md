@@ -32,6 +32,8 @@ The program is built as `target\release\diskman.exe`. Run it like this:
 ```sh
 diskman            # start on the list of drives
 diskman D:\Games   # scan that folder right away
+diskman --help     # short help (-h)
+diskman --version  # the version (-V)
 ```
 
 Run it as administrator to scan protected system folders and to use the Windows Update cleanup.

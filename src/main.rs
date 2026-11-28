@@ -21,11 +21,45 @@ use ratatui::crossterm::execute;
 
 use app::App;
 
+const HELP: &str = concat!(
+    "diskman ",
+    env!("CARGO_PKG_VERSION"),
+    ": see what takes the space on your drives, and free it.
+
+Usage:
+  diskman            start on the list of drives
+  diskman <folder>   scan that folder right away
+
+Options:
+  -h, --help         show this help
+  -V, --version      show the version
+
+In the app, press ? for the keys, w for the Windows Update cleanup
+and p for the programs you don't use. Run as administrator to scan
+system folders and to clean up.
+"
+);
+
 fn main() -> std::io::Result<()> {
     #[cfg(feature = "demo")]
     if std::env::args().nth(1).as_deref() == Some("--demo-gif") {
         let out = std::env::args_os().nth(2).map_or_else(|| PathBuf::from("docs/demo.gif"), PathBuf::from);
         return demo::record(&out);
+    }
+    match std::env::args().nth(1).as_deref() {
+        Some("-h" | "--help" | "/?") => {
+            print!("{HELP}");
+            return Ok(());
+        }
+        Some("-V" | "--version") => {
+            println!("diskman {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Some(flag) if flag.starts_with('-') && !std::path::Path::new(flag).is_dir() => {
+            eprintln!("Unknown option: {flag}\nTry: diskman --help");
+            std::process::exit(2);
+        }
+        _ => {}
     }
     let start = std::env::args_os().nth(1).map(PathBuf::from);
     if let Some(path) = &start
