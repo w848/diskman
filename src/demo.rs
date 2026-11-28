@@ -17,11 +17,14 @@ use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::{Color, Modifier};
 
-use crate::app::App;
-use crate::cleanup::{Action, Cleanup, Item, Target};
+use crate::app::{self, App};
+use crate::cleanup::{Action, Cleanup, Item, Kind, Target};
 use crate::drives::Drive;
+use crate::dupes::{Copy, Dupes, Group};
+use crate::history;
 use crate::programs::{Program, Programs};
-use crate::scan::Node;
+use crate::scan::{self, Node};
+use crate::types::{FileRef, Types};
 use crate::ui;
 
 const COLUMNS: u16 = 104;
@@ -64,8 +67,19 @@ pub fn record(out: &Path) -> io::Result<()> {
     shot(&mut app, 450);
     app.demo_scanning(c, 1_208_455, gb(371.9), 4, r"C:\Windows\WinSxS\amd64_microsoft-windows-shell");
     shot(&mut app, 450);
+    let nine_days_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(9 * 86_400);
+    app.demo_history(history::demo(&c_drive_before(), nine_days_ago));
     app.demo_scanned(c_drive(), 4.6);
-    shot(&mut app, 2200);
+    let grew = c_drive().size as i64 - c_drive_before().size as i64;
+    app.status += &format!(": {} since the last scan (9 days ago), s sorts by change", app::change_text(grew));
+    shot(&mut app, 2600);
+
+    // What grew since the last scan.
+    press(&mut app, KeyCode::Char('s'));
+    shot(&mut app, 2400);
+    press(&mut app, KeyCode::Char('s'));
+    press(&mut app, KeyCode::Char('s'));
+    app.status.clear();
 
     // Into Games, and an old game to the Recycle Bin.
     press(&mut app, KeyCode::Down);
@@ -85,8 +99,30 @@ pub fn record(out: &Path) -> io::Result<()> {
     app.status.clear();
     shot(&mut app, 800);
 
+    // Space by file type in the user's folder, and its biggest videos.
+    let home: Vec<String> = vec!["Users".into(), "demo".into()];
+    let types = Types::new(app.root.as_ref().and_then(|r| scan::node_at(r, &home)).expect("the demo home"), home.clone());
+    app.demo_types(types);
+    shot(&mut app, 2600);
+    press(&mut app, KeyCode::Enter);
+    shot(&mut app, 2200);
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Esc);
+
+    // Duplicate files, all copies but one ticked.
+    app.demo_dupes(Dupes::demo(home, dupe_groups()));
+    shot(&mut app, 1600);
+    press(&mut app, KeyCode::Char('a'));
+    shot(&mut app, 2400);
+    press(&mut app, KeyCode::Esc);
+
+    // Developer caches and old build folders.
+    app.demo_cleanup(Cleanup::demo(Kind::Dev, dev_items()));
+    shot(&mut app, 2800);
+    press(&mut app, KeyCode::Esc);
+
     // The Windows Update cleanup.
-    app.demo_cleanup(Cleanup::demo(cleanup_items()));
+    app.demo_cleanup(Cleanup::demo(Kind::Updates, cleanup_items()));
     shot(&mut app, 2400);
     press(&mut app, KeyCode::Char('D'));
     shot(&mut app, 2600);
@@ -135,7 +171,7 @@ fn c_drive() -> Node {
     with(
         r"C:\",
         vec![
-            with("Users", vec![folder("demo", gb(158.2), 412_904), folder("Public", gb(1.2), 2_310), folder("Default", gb(0.3), 1_120)]),
+            with("Users", vec![demo_home(), folder("Public", gb(1.2), 2_310), folder("Default", gb(0.3), 1_120)]),
             with(
                 "Games",
                 vec![
@@ -155,9 +191,121 @@ fn c_drive() -> Node {
     )
 }
 
+/// The made-up user folder: real files, so the space by type adds up.
+fn demo_home() -> Node {
+    let file = |name: &str, size: u64| Node::file(name.into(), size);
+    let with = |name: &str, children: Vec<Node>| Node::dir(name.into(), children);
+    let many = |prefix: &str, ext: &str, count: u64, each: u64| -> Vec<Node> {
+        (0..count).map(|i| Node::file(format!("{prefix}{:04}.{ext}", i + 1), each + (i * 7919) % (each / 4).max(1))).collect()
+    };
+    with(
+        "demo",
+        vec![
+            with(
+                "Videos",
+                vec![
+                    file("holiday-2025.mp4", gb(14.2)),
+                    file("wedding-full.mkv", gb(9.8)),
+                    file("drone-flights.mov", gb(6.4)),
+                    with("Recordings", many("game-capture-", "mp4", 24, gb(0.9))),
+                ],
+            ),
+            with(
+                "Downloads",
+                vec![
+                    file("photos-backup-2023.7z", gb(8.3)),
+                    file("linux-desktop-24.04.iso", gb(5.7)),
+                    file("windows-install.iso", gb(6.2)),
+                    file("old-projects.zip", gb(4.1)),
+                    file("office-setup.msi", gb(0.4)),
+                    file("drivers.zip", gb(1.2)),
+                ],
+            ),
+            with("Pictures", vec![with("Phone", many("IMG_", "jpg", 2600, mb(4.1))), with("Camera", many("DSC_", "cr3", 380, mb(27.0)))]),
+            with("Music", many("track-", "flac", 620, mb(31.0))),
+            with("Documents", vec![file("taxes-2025.pdf", mb(12.0)), file("thesis.docx", mb(48.0)), file("budget.xlsx", mb(3.0))]),
+            with("VMs", vec![file("test-server.vhdx", gb(22.5))]),
+            with(
+                "AppData",
+                vec![
+                    with("Local", vec![file("mail-archive.ost", gb(6.8)), file("browser-cache.db", gb(2.3)), file("app-telemetry.log", gb(0.6))]),
+                    with("Roaming", many("plugin-", "dll", 140, mb(18.0))),
+                ],
+            ),
+            with("Desktop", vec![file("photos-backup-2023 (1).7z", gb(8.3)), file("holiday-2025 - Copy.mp4", gb(14.2))]),
+        ],
+    )
+}
+
+/// The same C: as the last scan saw it, 9 days before.
+fn c_drive_before() -> Node {
+    let mut root = c_drive();
+    let shrink = |root: &mut Node, path: &[&str], by: u64| {
+        let path: Vec<String> = path.iter().map(|s| (*s).to_owned()).collect();
+        if let Some(node) = scan::node_at(root, &path) {
+            // Smaller then, and what's in it since is new.
+            let old = Node { size: node.size.saturating_sub(by), children: Vec::new(), ..node.clone() };
+            scan::replace(root, &path, old);
+        }
+    };
+    shrink(&mut root, &["Users", "demo", "Desktop"], gb(22.5));
+    shrink(&mut root, &["Users", "demo", "VMs"], gb(9.1));
+    shrink(&mut root, &["Games", "Flight Simulator"], gb(7.4));
+    shrink(&mut root, &["Windows"], gb(0.8));
+    root
+}
+
+fn dupe_groups() -> Vec<Group> {
+    let file = |folder: &[&str], name: &str, size: u64| Copy {
+        file: FileRef {
+            size,
+            folder: ["Users", "demo"].iter().chain(folder).map(|s| (*s).to_owned()).collect(),
+            name: name.into(),
+        },
+        ticked: false,
+    };
+    vec![
+        Group { size: gb(14.2), copies: vec![file(&["Desktop"], "holiday-2025 - Copy.mp4", gb(14.2)), file(&["Videos"], "holiday-2025.mp4", gb(14.2))] },
+        Group {
+            size: gb(8.3),
+            copies: vec![file(&["Desktop"], "photos-backup-2023 (1).7z", gb(8.3)), file(&["Downloads"], "photos-backup-2023.7z", gb(8.3))],
+        },
+        Group {
+            size: mb(412.0),
+            copies: vec![
+                file(&["Downloads"], "drivers (1).zip", mb(412.0)),
+                file(&["Downloads"], "drivers (2).zip", mb(412.0)),
+                file(&["Downloads"], "drivers.zip", mb(412.0)),
+            ],
+        },
+    ]
+}
+
+fn dev_items() -> Vec<Item> {
+    let item = |label: &str, path: &str, action, safe, size: u64| Item {
+        target: Target { label: String::from(label), path: path.into(), action, safe },
+        ticked: safe,
+        size: Some(size),
+        files: 1_000,
+        unreadable: false,
+    };
+    vec![
+        item("npm cache", r"C:\Users\demo\AppData\Local\npm-cache", Action::Empty, true, gb(3.2)),
+        item("pip cache", r"C:\Users\demo\AppData\Local\pip\Cache", Action::Empty, true, gb(1.1)),
+        item("Cargo downloaded crates", r"C:\Users\demo\.cargo\registry\cache", Action::Empty, true, gb(2.4)),
+        item("Gradle cache", r"C:\Users\demo\.gradle\caches", Action::Empty, true, gb(4.7)),
+        item("NuGet packages (restored again at the next build)", r"C:\Users\demo\.nuget\packages", Action::Empty, false, gb(2.9)),
+        item("Rust build, not touched in 140 days", r"D:\Projects\tile-engine\target", Action::Remove, true, gb(6.3)),
+        item("Rust build, touched today", r"D:\Projects\weather-cli\target", Action::Remove, false, gb(2.2)),
+        item("Node.js packages, not touched in 212 days", r"D:\Projects\old-shop\node_modules", Action::Remove, true, gb(1.8)),
+        item("Node.js packages, touched yesterday", r"D:\Projects\blog\node_modules", Action::Remove, false, mb(930.0)),
+        item(".NET build, not touched in 301 days", r"D:\Projects\invoice-tool\bin", Action::Remove, true, mb(410.0)),
+    ]
+}
+
 fn cleanup_items() -> Vec<Item> {
-    let item = |label, path: &str, action, safe, size: Option<u64>| Item {
-        target: Target { label, path: path.into(), action, safe },
+    let item = |label: &str, path: &str, action, safe, size: Option<u64>| Item {
+        target: Target { label: String::from(label), path: path.into(), action, safe },
         ticked: safe,
         size,
         files: 1_000,

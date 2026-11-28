@@ -8,10 +8,13 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Cell, Clear, Paragraph, Row, Table, Wrap};
 
-use crate::app::{App, Dialog, Screen, Sort};
-use crate::cleanup::Action;
+use crate::app::{self, App, Dialog, Doomed, Screen, Sort};
+use crate::cleanup::{Action, Kind};
+use crate::dupes;
+use crate::history;
 use crate::programs::{self, UNUSED_DAYS};
 use crate::size;
+use crate::types;
 
 const ACCENT: Color = Color::Rgb(0xf0, 0x7a, 0x3a);
 const DIR: Color = Color::Rgb(0x61, 0xaf, 0xef);
@@ -19,6 +22,8 @@ const DIM: Color = Color::Rgb(0x80, 0x86, 0x90);
 const SELECTED: Color = Color::Rgb(0x3e, 0x44, 0x51);
 const RED: Color = Color::Rgb(0xe0, 0x6c, 0x75);
 const YELLOW: Color = Color::Rgb(0xe5, 0xc0, 0x7b);
+const GREEN: Color = Color::Rgb(0x98, 0xc3, 0x79);
+const TRACK: Color = Color::Rgb(0x2c, 0x31, 0x3a);
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let [title, summary, list, status, keys] = Layout::vertical([
@@ -35,10 +40,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Screen::Tree => draw_tree(frame, app, title, summary, list, keys),
         Screen::Cleanup => draw_cleanup(frame, app, title, summary, list, keys),
         Screen::Programs => draw_programs(frame, app, title, summary, list, keys),
+        Screen::Types => draw_types(frame, app, title, summary, list, keys),
+        Screen::Dupes => draw_dupes(frame, app, title, summary, list, keys),
     }
     frame.render_widget(Paragraph::new(app.status.as_str()).fg(Color::Yellow), status);
     match &app.dialog {
-        Some(Dialog::Delete { permanent }) => draw_delete(frame, app, *permanent),
+        Some(Dialog::Delete { permanent, items }) => draw_delete(frame, items, *permanent),
         Some(Dialog::Clean) => draw_clean(frame, app),
         Some(Dialog::Uninstall) => draw_uninstall(frame, app),
         Some(Dialog::Help) => draw_help(frame),
@@ -100,7 +107,10 @@ fn draw_drives(frame: &mut Frame, app: &mut App, title: Rect, summary: Rect, lis
     .row_highlight_style(Style::new().bg(SELECTED))
     .highlight_symbol("▶ ");
     frame.render_stateful_widget(table, list, &mut app.drive_state);
-    frame.render_widget(keys_line(&[("Enter", "scan"), ("w", "updates"), ("p", "programs"), ("r", "refresh"), ("?", "help"), ("q", "quit")]), keys);
+    frame.render_widget(
+        keys_line(&[("Enter", "scan"), ("c", "dev caches"), ("w", "updates"), ("p", "programs"), ("r", "refresh"), ("?", "help"), ("q", "quit")]),
+        keys,
+    );
 }
 
 fn draw_tree(frame: &mut Frame, app: &mut App, title: Rect, summary: Rect, list: Rect, keys: Rect) {
@@ -127,6 +137,13 @@ fn draw_tree(frame: &mut Frame, app: &mut App, title: Rect, summary: Rect, list:
             }
         }
     }
+    if let Some(history) = &app.history
+        && let Some(change) = history.change_of(&app.path, current)
+        && change.unsigned_abs() >= history::MIN
+    {
+        let when = programs::ago(history.when, std::time::SystemTime::now());
+        text.push(Span::from(format!("   {} since the last scan ({when})", app::change_text(change))).fg(change_color(change)));
+    }
     let unreadable = current.unreadable_count();
     if unreadable > 0 {
         text.push(Span::from(format!("   {} not readable", size::counted(unreadable as u64, "folder"))).fg(DIM));
@@ -137,6 +154,8 @@ fn draw_tree(frame: &mut Frame, app: &mut App, title: Rect, summary: Rect, list:
     frame.render_widget(Line::from(text), summary);
 
     let total = current.size.max(1) as f64;
+    let history = app.history.as_ref();
+    let past = history.and_then(|h| h.at(&app.path));
     let rows: Vec<Row> = current
         .children
         .iter()
@@ -153,19 +172,32 @@ fn draw_tree(frame: &mut Frame, app: &mut App, title: Rect, summary: Rect, list:
             } else {
                 Line::from(node.name.clone())
             };
-            Row::new(vec![
+            let mut cells = vec![
                 Cell::from(Line::from(size::format(node.size)).alignment(Alignment::Right)),
-                Cell::from(size::bar(fraction, 20)).fg(bar_color(fraction)).bg(Color::Rgb(0x2c, 0x31, 0x3a)),
+                Cell::from(size::bar(fraction, 20)).fg(bar_color(fraction)).bg(TRACK),
                 Cell::from(Line::from(format!("{:.1}%", fraction * 100.0)).alignment(Alignment::Right)).fg(DIM),
-                Cell::from(name),
-            ])
+            ];
+            if let Some(history) = history {
+                cells.push(change_cell(history.change(past, node)));
+            }
+            cells.push(Cell::from(name));
+            Row::new(cells)
         })
         .collect();
     let empty = rows.is_empty();
     let sort = if app.sort == Sort::Size { "Size ▼" } else { "Size" };
     let name = if app.sort == Sort::Name { "Name ▲" } else { "Name" };
-    let table = Table::new(rows, [Constraint::Length(9), Constraint::Length(20), Constraint::Length(6), Constraint::Fill(1)])
-        .header(Row::new([Cell::from(Line::from(sort).alignment(Alignment::Right)), Cell::from(""), Cell::from(""), Cell::from(name)]).fg(DIM))
+    let mut widths = vec![Constraint::Length(9), Constraint::Length(20), Constraint::Length(6)];
+    let mut header = vec![Cell::from(Line::from(sort).alignment(Alignment::Right)), Cell::from(""), Cell::from("")];
+    if history.is_some() {
+        widths.push(Constraint::Length(9));
+        let change = if app.sort == Sort::Change { "Change ▼" } else { "Change" };
+        header.push(Cell::from(Line::from(change).alignment(Alignment::Right)));
+    }
+    widths.push(Constraint::Fill(1));
+    header.push(Cell::from(name));
+    let table = Table::new(rows, widths)
+        .header(Row::new(header).fg(DIM))
         .column_spacing(1)
         .row_highlight_style(Style::new().bg(SELECTED).add_modifier(Modifier::BOLD))
         .highlight_symbol("▶ ");
@@ -178,11 +210,11 @@ fn draw_tree(frame: &mut Frame, app: &mut App, title: Rect, summary: Rect, list:
     frame.render_widget(
         keys_line(&[
             ("Enter", "open"),
-            ("⌫", "back"),
             ("d", "recycle"),
-            ("D", "delete"),
             ("s", "sort"),
-            ("r", "rescan"),
+            ("t", "types"),
+            ("f", "dupes"),
+            ("c", "caches"),
             ("w", "updates"),
             ("p", "programs"),
             ("?", "help"),
@@ -215,13 +247,43 @@ fn draw_scanning(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-fn draw_delete(frame: &mut Frame, app: &App, permanent: bool) {
-    let Some(node) = app.selected() else { return };
-    let what = if node.is_dir {
-        format!("{}\\  ({}, {})", node.name, size::format(node.size), size::counted(node.files, "file"))
+/// Grown: yellow, red from 1 GB. Shrunk: green.
+fn change_color(change: i64) -> Color {
+    if change >= 1 << 30 {
+        RED
+    } else if change > 0 {
+        YELLOW
     } else {
-        format!("{}  ({})", node.name, size::format(node.size))
-    };
+        GREEN
+    }
+}
+
+fn change_cell(change: Option<i64>) -> Cell<'static> {
+    match change {
+        Some(change) if change.unsigned_abs() >= history::MIN => {
+            Cell::from(Line::from(app::change_text(change)).alignment(Alignment::Right)).fg(change_color(change))
+        }
+        _ => Cell::from(""),
+    }
+}
+
+fn describe(item: &Doomed) -> String {
+    if item.is_dir {
+        format!("{}\\  ({}, {})", item.name, size::format(item.size), size::counted(item.files, "file"))
+    } else {
+        format!("{}  ({})", item.name, size::format(item.size))
+    }
+}
+
+fn draw_delete(frame: &mut Frame, items: &[Doomed], permanent: bool) {
+    let mut what: Vec<Line> = items.iter().take(6).map(|i| Line::from(describe(i)).fg(DIR)).collect();
+    if items.len() > 6 {
+        what.push(Line::from(format!("and {} more", items.len() - 6)).fg(DIR));
+    }
+    if items.len() > 1 {
+        let total: u64 = items.iter().map(|i| i.size).sum();
+        what.push(Line::from(format!("{} in all", size::format(total))).bold());
+    }
     let (question, note, color) = if permanent {
         ("Delete permanently?", "This can't be undone.", Color::Rgb(0xe0, 0x6c, 0x75))
     } else {
@@ -231,10 +293,9 @@ fn draw_delete(frame: &mut Frame, app: &App, permanent: bool) {
             Color::Rgb(0xe5, 0xc0, 0x7b),
         )
     };
-    let text = vec![
-        Line::from(question).bold(),
-        Line::from(""),
-        Line::from(what).fg(DIR),
+    let mut text = vec![Line::from(question).bold(), Line::from("")];
+    text.extend(what);
+    text.extend([
         Line::from(""),
         Line::from(note).fg(DIM),
         Line::from(""),
@@ -244,8 +305,8 @@ fn draw_delete(frame: &mut Frame, app: &App, permanent: bool) {
             Span::from(" n ").fg(Color::Black).bg(DIM),
             Span::from(" no"),
         ]),
-    ];
-    let popup = centered(frame.area(), 64, 9);
+    ]);
+    let popup = centered(frame.area(), 72, text.len() as u16 + 2);
     frame.render_widget(Clear, popup);
     frame.render_widget(
         Paragraph::new(text)
@@ -257,8 +318,10 @@ fn draw_delete(frame: &mut Frame, app: &App, permanent: bool) {
 }
 
 fn draw_cleanup(frame: &mut Frame, app: &mut App, title: Rect, summary: Rect, list: Rect, keys: Rect) {
-    frame.render_widget(title_line("Windows Update files".into()), title);
+    let scanned = app.root.is_some();
     let Some(cleanup) = &mut app.cleanup else { return };
+    let dev = cleanup.kind == Kind::Dev;
+    frame.render_widget(title_line(if dev { "Developer caches" } else { "Windows Update files" }.into()), title);
 
     let text = if cleanup.cleaning() {
         let current = cleanup.progress.current.lock().map(|c| c.clone()).unwrap_or_default();
@@ -282,8 +345,11 @@ fn draw_cleanup(frame: &mut Frame, app: &mut App, title: Rect, summary: Rect, li
         if cleanup.measuring() {
             spans.push(Span::from("   measuring...").fg(Color::Yellow));
         }
-        if !cleanup.elevated {
+        if !cleanup.elevated && !dev {
             spans.push(Span::from("   not administrator: restart diskman as administrator to delete").fg(RED));
+        }
+        if dev && !scanned {
+            spans.push(Span::from("   scan your projects folder to also find node_modules and build folders").fg(DIM));
         }
         Line::from(spans)
     };
@@ -299,7 +365,7 @@ fn draw_cleanup(frame: &mut Frame, app: &mut App, title: Rect, summary: Rect, li
                 None => "...".into(),
             };
             let mut name = vec![
-                Span::from(item.target.label).bold().fg(if item.target.safe { DIR } else { YELLOW }),
+                Span::from(item.target.label.clone()).bold().fg(if item.target.safe || dev { DIR } else { YELLOW }),
                 Span::from(format!("  {}", item.target.path.display())).fg(DIM),
             ];
             if item.unreadable {
@@ -321,13 +387,14 @@ fn draw_cleanup(frame: &mut Frame, app: &mut App, title: Rect, summary: Rect, li
     frame.render_stateful_widget(table, list, &mut cleanup.state);
     if empty {
         let area = Rect { y: list.y + 2, height: 1, ..list };
-        frame.render_widget(Paragraph::new("No Windows Update files to clean").fg(DIM).alignment(Alignment::Center), area);
+        let none = if dev { "No developer caches found" } else { "No Windows Update files to clean" };
+        frame.render_widget(Paragraph::new(none).fg(DIM).alignment(Alignment::Center), area);
     }
 
     frame.render_widget(
         keys_line(&[
             ("Space", "tick"),
-            ("a", "all safe"),
+            ("a", if dev { "suggested" } else { "all safe" }),
             ("D", "delete ticked"),
             ("e", "explorer"),
             ("r", "measure"),
@@ -339,21 +406,32 @@ fn draw_cleanup(frame: &mut Frame, app: &mut App, title: Rect, summary: Rect, li
 
 fn draw_clean(frame: &mut Frame, app: &App) {
     let Some(cleanup) = &app.cleanup else { return };
-    let mut text = vec![Line::from("Delete the ticked Windows Update files?").bold(), Line::from("")];
-    for item in cleanup.ticked() {
+    let dev = cleanup.kind == Kind::Dev;
+    let question = if dev { "Delete the ticked developer caches?" } else { "Delete the ticked Windows Update files?" };
+    let mut text = vec![Line::from(question).bold(), Line::from("")];
+    let ticked: Vec<_> = cleanup.ticked().collect();
+    for item in ticked.iter().take(8) {
         let size = if item.target.action == Action::Dism { "DISM".into() } else { size::format(item.size.unwrap_or(0)) };
+        let what = if dev { item.target.path.display().to_string() } else { item.target.label.clone() };
         text.push(Line::from(vec![
             Span::from(format!("{size:>9}  ")),
-            Span::from(item.target.label).fg(if item.target.safe { DIR } else { YELLOW }),
+            Span::from(shorten(&what, 60)).fg(if item.target.safe || dev { DIR } else { YELLOW }),
         ]));
+    }
+    if ticked.len() > 8 {
+        text.push(Line::from(format!("and {} more", ticked.len() - 8)).fg(DIR));
     }
     text.push(Line::from(""));
     text.push(Line::from(format!("{} deleted permanently (not to the Recycle Bin).", size::format(cleanup.ticked_size()))).fg(DIM));
-    text.push(Line::from("Windows downloads updates again if it needs them.").fg(DIM));
+    if dev {
+        text.push(Line::from("Package managers download them again, and builds make them again.").fg(DIM));
+    } else {
+        text.push(Line::from("Windows downloads updates again if it needs them.").fg(DIM));
+    }
     if cleanup.dism_ticked() {
         text.push(Line::from("DISM cleans WinSxS the way Windows does; it can take 5 to 30 minutes.").fg(DIM));
     }
-    if cleanup.ticked().any(|i| !i.target.safe) {
+    if !dev && cleanup.ticked().any(|i| !i.target.safe) {
         text.push(Line::from(""));
         text.push(Line::from("Windows.old ticked: you can no longer go back to the previous Windows.").fg(RED));
     }
@@ -491,8 +569,11 @@ fn draw_help(frame: &mut Frame) {
         ("d  Delete", "move to the Recycle Bin"),
         ("D  Shift+Delete", "delete permanently"),
         ("e", "show in Explorer"),
-        ("s", "sort by size / by name"),
+        ("s", "sort by size / change since last scan / name"),
         ("r", "scan this folder again"),
+        ("t", "space by file type in this folder"),
+        ("f", "duplicate files in this folder"),
+        ("c", "developer caches and old build folders"),
         ("w", "Windows Update files safe to delete"),
         ("p", "programs, least recently used first"),
         ("Esc", "stop a scan, or go back"),
@@ -504,11 +585,189 @@ fn draw_help(frame: &mut Frame) {
     for (key, what) in keys {
         lines.push(Line::from(vec![Span::from(format!("{key:>20}  ")).fg(ACCENT), Span::from(what)]));
     }
-    let popup = centered(frame.area(), 66, lines.len() as u16 + 2);
+    let popup = centered(frame.area(), 72, lines.len() as u16 + 2);
     frame.render_widget(Clear, popup);
     frame.render_widget(
         Paragraph::new(lines).block(Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(ACCENT))),
         popup,
+    );
+}
+
+fn draw_types(frame: &mut Frame, app: &mut App, title: Rect, summary: Rect, list: Rect, keys: Rect) {
+    let Some(base) = app.types.as_ref().map(|t| t.base.clone()) else { return };
+    let folder = app.full_path(&base).display().to_string();
+    let Some(types) = &mut app.types else { return };
+
+    if let Some(open) = types.open {
+        let kind = &types.kinds[open];
+        frame.render_widget(title_line(format!("{}: {folder}", kind.name)), title);
+        let shown = kind.biggest.len() as u64;
+        let mut text = vec![
+            Span::from(size::format(kind.size)).bold(),
+            Span::from(format!(" in {}", size::counted(kind.files, "file"))),
+        ];
+        if shown < kind.files {
+            text.push(Span::from(format!("   the {shown} biggest:")).fg(DIM));
+        }
+        frame.render_widget(Line::from(text), summary);
+        let total = kind.size.max(1) as f64;
+        let rows: Vec<Row> = kind
+            .biggest
+            .iter()
+            .map(|file| {
+                let fraction = file.size as f64 / total;
+                Row::new(vec![
+                    Cell::from(Line::from(size::format(file.size)).alignment(Alignment::Right)),
+                    Cell::from(size::bar(fraction, 12)).fg(bar_color(fraction)).bg(TRACK),
+                    Cell::from(types::relative(file, &types.base)),
+                ])
+            })
+            .collect();
+        let table = Table::new(rows, [Constraint::Length(9), Constraint::Length(12), Constraint::Fill(1)])
+            .header(Row::new([Cell::from(Line::from("Size ▼").alignment(Alignment::Right)), Cell::from(""), Cell::from("File")]).fg(DIM))
+            .column_spacing(1)
+            .row_highlight_style(Style::new().bg(SELECTED).add_modifier(Modifier::BOLD))
+            .highlight_symbol("▶ ");
+        frame.render_stateful_widget(table, list, &mut types.files_state);
+        frame.render_widget(keys_line(&[("e", "explorer"), ("d", "recycle"), ("D", "delete"), ("Esc", "back")]), keys);
+        return;
+    }
+
+    frame.render_widget(title_line(format!("Space by file type: {folder}")), title);
+    let files: u64 = types.kinds.iter().map(|k| k.files).sum();
+    frame.render_widget(
+        Line::from(vec![Span::from(size::format(types.total)).bold(), Span::from(format!(" in {}", size::counted(files, "file")))]),
+        summary,
+    );
+    let total = types.total.max(1) as f64;
+    let rows: Vec<Row> = types
+        .kinds
+        .iter()
+        .map(|kind| {
+            let fraction = kind.size as f64 / total;
+            let exts: Vec<String> = kind
+                .exts
+                .iter()
+                .take(4)
+                .map(|(ext, bytes)| format!("{} {}", if ext.is_empty() { "(none)" } else { ext }, size::format(*bytes)))
+                .collect();
+            Row::new(vec![
+                Cell::from(Line::from(size::format(kind.size)).alignment(Alignment::Right)),
+                Cell::from(size::bar(fraction, 20)).fg(bar_color(fraction)).bg(TRACK),
+                Cell::from(Line::from(format!("{:.1}%", fraction * 100.0)).alignment(Alignment::Right)).fg(DIM),
+                Cell::from(Line::from(size::count(kind.files)).alignment(Alignment::Right)).fg(DIM),
+                Cell::from(Line::from(vec![Span::from(kind.name).bold().fg(DIR), Span::from(format!("  {}", exts.join(", "))).fg(DIM)])),
+            ])
+        })
+        .collect();
+    let empty = rows.is_empty();
+    let table = Table::new(
+        rows,
+        [Constraint::Length(9), Constraint::Length(20), Constraint::Length(6), Constraint::Length(10), Constraint::Fill(1)],
+    )
+    .header(
+        Row::new([
+            Cell::from(Line::from("Size ▼").alignment(Alignment::Right)),
+            Cell::from(""),
+            Cell::from(""),
+            Cell::from(Line::from("Files").alignment(Alignment::Right)),
+            Cell::from("Kind"),
+        ])
+        .fg(DIM),
+    )
+    .column_spacing(1)
+    .row_highlight_style(Style::new().bg(SELECTED).add_modifier(Modifier::BOLD))
+    .highlight_symbol("▶ ");
+    frame.render_stateful_widget(table, list, &mut types.state);
+    if empty {
+        let area = Rect { y: list.y + 2, height: 1, ..list };
+        frame.render_widget(Paragraph::new("No files here").fg(DIM).alignment(Alignment::Center), area);
+    }
+    frame.render_widget(keys_line(&[("Enter", "biggest files"), ("Esc", "back")]), keys);
+}
+
+fn draw_dupes(frame: &mut Frame, app: &mut App, title: Rect, summary: Rect, list: Rect, keys: Rect) {
+    let Some(base) = app.dupes.as_ref().map(|d| d.base.clone()) else { return };
+    let folder = app.full_path(&base).display().to_string();
+    let Some(dupes) = &mut app.dupes else { return };
+    frame.render_widget(title_line(format!("Duplicate files: {folder}")), title);
+
+    let text = if dupes.searching() {
+        Line::from(
+            Span::from(format!(
+                "Comparing {} of the same size... {} checked, {} read",
+                size::counted(dupes.candidates, "file"),
+                size::count(dupes.progress.files.load(Ordering::Relaxed)),
+                size::format(dupes.progress.bytes.load(Ordering::Relaxed)),
+            ))
+            .fg(Color::Yellow),
+        )
+    } else {
+        let mut spans = vec![
+            Span::from(size::format(dupes.extra())).bold(),
+            Span::from(format!(
+                " to free by keeping one copy of each ({} with copies, of 1 MB or more)",
+                size::counted(dupes.groups.len() as u64, "file")
+            )),
+        ];
+        let ticked = dupes.ticked().count() as u64;
+        if ticked > 0 {
+            spans.push(Span::from(format!("   {} ticked ({})", ticked, size::format(dupes.ticked_size()))).fg(ACCENT));
+        }
+        Line::from(spans)
+    };
+    frame.render_widget(text, summary);
+
+    let rows: Vec<Row> = dupes
+        .lines
+        .iter()
+        .map(|line| match *line {
+            dupes::Line::Group(g) => {
+                let group = &dupes.groups[g];
+                let mut text = vec![
+                    Span::from(format!("{} copies", group.copies.len())).bold().fg(DIR),
+                    Span::from(format!("  {} to free", size::format(group.extra()))).fg(DIM),
+                ];
+                if group.programs() {
+                    text.push(Span::from("  program files: each program may need its own copy").fg(YELLOW));
+                }
+                Row::new(vec![
+                    Cell::from(""),
+                    Cell::from(Line::from(size::format(group.size)).alignment(Alignment::Right)).bold(),
+                    Cell::from(Line::from(text)),
+                ])
+            }
+            dupes::Line::Copy(g, c) => {
+                let copy = &dupes.groups[g].copies[c];
+                Row::new(vec![
+                    Cell::from(if copy.ticked { "[x]" } else { "[ ]" }).fg(if copy.ticked { ACCENT } else { DIM }),
+                    Cell::from(""),
+                    Cell::from(types::relative(&copy.file, &dupes.base)).fg(if copy.ticked { ACCENT } else { Color::Reset }),
+                ])
+            }
+        })
+        .collect();
+    let empty = rows.is_empty();
+    let table = Table::new(rows, [Constraint::Length(3), Constraint::Length(9), Constraint::Fill(1)])
+        .header(Row::new(["", "Each", "Copies"]).fg(DIM))
+        .column_spacing(1)
+        .row_highlight_style(Style::new().bg(SELECTED).add_modifier(Modifier::BOLD))
+        .highlight_symbol("▶ ");
+    frame.render_stateful_widget(table, list, &mut dupes.state);
+    if empty && !dupes.searching() {
+        let area = Rect { y: list.y + 2, height: 1, ..list };
+        frame.render_widget(Paragraph::new("No duplicate files of 1 MB or more here").fg(DIM).alignment(Alignment::Center), area);
+    }
+    frame.render_widget(
+        keys_line(&[
+            ("Space", "tick"),
+            ("a", "all but one"),
+            ("d", "recycle ticked"),
+            ("D", "delete ticked"),
+            ("e", "explorer"),
+            ("Esc", "back"),
+        ]),
+        keys,
     );
 }
 

@@ -28,8 +28,17 @@ pub enum Action {
     Dism,
 }
 
+/// Which cleanup the screen shows.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind {
+    /// Windows Update files (needs administrator rights).
+    Updates,
+    /// Package manager caches and build folders.
+    Dev,
+}
+
 pub struct Target {
-    pub label: &'static str,
+    pub label: String,
     pub path: PathBuf,
     pub action: Action,
     /// Ticked when the screen opens. Windows.old isn't: it's the way back.
@@ -42,27 +51,27 @@ pub fn targets() -> Vec<Target> {
     let drive = std::env::var("SystemDrive").map_or_else(|_| PathBuf::from(r"C:\"), |d| PathBuf::from(format!("{d}\\")));
     let all = [
         Target {
-            label: "Downloaded updates",
+            label: "Downloaded updates".into(),
             path: windows.join(r"SoftwareDistribution\Download"),
             action: Action::Empty,
             safe: true,
         },
         Target {
-            label: "Delivery Optimization cache",
+            label: "Delivery Optimization cache".into(),
             path: windows.join(r"ServiceProfiles\NetworkService\AppData\Local\Microsoft\Windows\DeliveryOptimization\Cache"),
             action: Action::Empty,
             safe: true,
         },
-        Target { label: "Upgrade leftovers", path: drive.join("$Windows.~BT"), action: Action::Remove, safe: true },
-        Target { label: "Upgrade leftovers", path: drive.join("$Windows.~WS"), action: Action::Remove, safe: true },
+        Target { label: "Upgrade leftovers".into(), path: drive.join("$Windows.~BT"), action: Action::Remove, safe: true },
+        Target { label: "Upgrade leftovers".into(), path: drive.join("$Windows.~WS"), action: Action::Remove, safe: true },
         Target {
-            label: "Previous Windows (no going back after)",
+            label: "Previous Windows (no going back after)".into(),
             path: drive.join("Windows.old"),
             action: Action::Remove,
             safe: false,
         },
         Target {
-            label: "Old versions of updated components (DISM, can take minutes)",
+            label: "Old versions of updated components (DISM, can take minutes)".into(),
             path: windows.join("WinSxS"),
             action: Action::Dism,
             safe: true,
@@ -70,6 +79,12 @@ pub fn targets() -> Vec<Target> {
     ];
     // Not readable without administrator rights still means it's there.
     all.into_iter().filter(|t| !matches!(t.path.try_exists(), Ok(false))).collect()
+}
+
+impl Item {
+    fn new(target: Target) -> Self {
+        Item { ticked: target.safe, target, size: None, files: 0, unreadable: false }
+    }
 }
 
 pub struct Item {
@@ -117,6 +132,7 @@ enum Job {
 
 /// The cleanup screen: the places, their sizes, and a clean running.
 pub struct Cleanup {
+    pub kind: Kind,
     pub items: Vec<Item>,
     pub state: TableState,
     pub elevated: bool,
@@ -126,19 +142,29 @@ pub struct Cleanup {
 }
 
 impl Cleanup {
+    /// The Windows Update cleanup.
     pub fn open() -> Self {
-        let items = targets()
-            .into_iter()
-            .map(|target| Item { ticked: target.safe, target, size: None, files: 0, unreadable: false })
-            .collect();
+        let items = targets().into_iter().map(Item::new).collect();
+        Cleanup::with(Kind::Updates, items)
+    }
+
+    /// The developer caches, and the build folders `found` in the last scan.
+    pub fn dev(found: Vec<crate::devcache::Found>) -> Self {
+        let mut items: Vec<Item> = crate::devcache::caches().into_iter().map(Item::new).collect();
+        items.extend(found.into_iter().map(|f| Item { size: Some(f.size), files: f.files, ..Item::new(f.target) }));
+        Cleanup::with(Kind::Dev, items)
+    }
+
+    fn with(kind: Kind, items: Vec<Item>) -> Self {
         let mut cleanup = Cleanup {
+            kind,
             items,
             state: TableState::default().with_selected(Some(0)),
             elevated: elevated(),
             progress: Arc::default(),
             job: None,
         };
-        cleanup.measure();
+        cleanup.measure_unknown();
         cleanup
     }
 
@@ -190,20 +216,28 @@ impl Cleanup {
 
     /// Measure every place again (after changes made outside).
     pub fn measure(&mut self) {
+        for i in &mut self.items {
+            i.size = None;
+        }
+        self.measure_unknown();
+    }
+
+    /// Measure the places whose size isn't known yet.
+    fn measure_unknown(&mut self) {
         if self.cleaning() {
             return;
         }
         self.cancel();
-        for i in &mut self.items {
-            i.size = None;
-        }
         let (tx, rx) = mpsc::channel();
         let progress = Arc::new(Progress::default());
         self.progress = progress.clone();
         // WinSxS isn't measured: it's mostly hard links to Windows' own files,
         // so adding up its files would show far more than it really takes.
-        let paths: Vec<Option<PathBuf>> =
-            self.items.iter().map(|i| (i.target.action != Action::Dism).then(|| i.target.path.clone())).collect();
+        let paths: Vec<Option<PathBuf>> = self
+            .items
+            .iter()
+            .map(|i| (i.target.action != Action::Dism && i.size.is_none()).then(|| i.target.path.clone()))
+            .collect();
         std::thread::spawn(move || {
             for (index, path) in paths.iter().enumerate() {
                 if progress.cancel.load(Ordering::Relaxed) {
@@ -220,7 +254,7 @@ impl Cleanup {
 
     /// Why a clean can't start now, if it can't.
     pub fn cannot_clean(&self) -> Option<&'static str> {
-        if !self.elevated {
+        if !self.elevated && self.kind == Kind::Updates {
             Some("Run diskman as administrator to delete Windows Update files")
         } else if self.cleaning() {
             Some("Wait for the cleanup in progress to finish")
@@ -516,8 +550,8 @@ pub fn elevated() -> bool {
 #[cfg(feature = "demo")]
 impl Cleanup {
     /// Made-up places and sizes, for the README's demo GIF.
-    pub fn demo(items: Vec<Item>) -> Self {
-        Cleanup { items, state: TableState::default().with_selected(Some(0)), elevated: true, progress: Arc::default(), job: None }
+    pub fn demo(kind: Kind, items: Vec<Item>) -> Self {
+        Cleanup { kind, items, state: TableState::default().with_selected(Some(0)), elevated: true, progress: Arc::default(), job: None }
     }
 }
 

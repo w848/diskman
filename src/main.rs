@@ -6,10 +6,14 @@ mod app;
 mod cleanup;
 #[cfg(feature = "demo")]
 mod demo;
+mod devcache;
 mod drives;
+mod dupes;
+mod history;
 mod programs;
 mod scan;
 mod size;
+mod types;
 mod ui;
 
 use std::path::PathBuf;
@@ -34,9 +38,11 @@ Options:
   -h, --help         show this help
   -V, --version      show the version
 
-In the app, press ? for the keys, w for the Windows Update cleanup
-and p for the programs you don't use. Run as administrator to scan
-system folders and to clean up.
+In the app, press ? for the keys. After a scan: t shows the space by
+file type, f finds duplicate files, s sorts by what grew since the
+last scan. c cleans developer caches, w Windows Update files, and p
+lists the programs you don't use. Run as administrator to scan system
+folders and to clean Windows Update files.
 "
 );
 

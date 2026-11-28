@@ -2,21 +2,26 @@
 //! deleting what takes room. Scans and deletes run in the background so the
 //! screen stays live.
 
+use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use ratatui::widgets::TableState;
 
-use crate::cleanup::Cleanup;
+use crate::cleanup::{self, Cleanup};
+use crate::devcache;
 use crate::drives::{self, Drive};
+use crate::dupes::{self, Dupes};
+use crate::history::{self, History, Past};
 use crate::programs::{self, Programs};
 use crate::scan::{self, Node, Progress};
 use crate::size;
+use crate::types::{FileRef, Types};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Screen {
@@ -26,16 +31,38 @@ pub enum Screen {
     Cleanup,
     /// Installed programs, least recently used first.
     Programs,
+    /// Space by file type in the folder shown.
+    Types,
+    /// Duplicate files in the folder shown.
+    Dupes,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Sort {
     Size,
     Name,
+    /// What grew most since the last scan first.
+    Change,
+}
+
+/// A file or folder to delete: `folder` is the names from the root.
+#[derive(Clone)]
+pub struct Doomed {
+    pub folder: Vec<String>,
+    pub name: String,
+    pub size: u64,
+    pub files: u64,
+    pub is_dir: bool,
+}
+
+impl Doomed {
+    fn file(file: &FileRef) -> Self {
+        Doomed { folder: file.folder.clone(), name: file.name.clone(), size: file.size, files: 1, is_dir: false }
+    }
 }
 
 pub enum Dialog {
-    Delete { permanent: bool },
+    Delete { permanent: bool, items: Vec<Doomed> },
     /// Delete the ticked Windows Update files?
     Clean,
     /// Run the selected program's uninstaller?
@@ -55,10 +82,8 @@ pub struct ScanJob {
 
 /// A delete running in the background.
 pub struct DeleteJob {
-    rx: Receiver<Result<(), String>>,
-    path: Vec<String>,
-    pub name: String,
-    size: u64,
+    rx: Receiver<Vec<Result<(), String>>>,
+    items: Vec<Doomed>,
     permanent: bool,
 }
 
@@ -78,6 +103,10 @@ pub struct App {
     pub dialog: Option<Dialog>,
     pub cleanup: Option<Cleanup>,
     pub programs: Option<Programs>,
+    pub types: Option<Types>,
+    pub dupes: Option<Dupes>,
+    /// What the last scan of this folder found, before this one.
+    pub history: Option<History>,
     /// The screen to go back to from the cleanup or the programs.
     back: Screen,
     pub status: String,
@@ -103,6 +132,9 @@ impl App {
             dialog: None,
             cleanup: None,
             programs: None,
+            types: None,
+            dupes: None,
+            history: None,
             back: Screen::Drives,
             status: String::new(),
             quit: false,
@@ -122,6 +154,7 @@ impl App {
         }
         self.root_path = path.clone();
         self.root = None;
+        self.history = None;
         self.path.clear();
         self.state.select(Some(0));
         self.screen = Screen::Tree;
@@ -164,43 +197,46 @@ impl App {
             let job = self.scan.take().expect("a scan");
             let seconds = job.started.elapsed().as_secs_f64();
             let selected = self.selected().map(|n| n.name.clone());
-            match &mut self.root {
+            let fresh = match &mut self.root {
                 Some(root) if !job.path.is_empty() || job.full == self.root_path => {
                     scan::replace(root, &job.path, node);
+                    false
                 }
-                _ => self.root = Some(node),
+                _ => {
+                    self.root = Some(node);
+                    true
+                }
+            };
+            self.status = format!("Scanned {} in {seconds:.1} s", job.full.display());
+            // The first scan compares with the one before; every scan is saved for the next.
+            if fresh {
+                self.history = history::load(&self.root_path);
+                if let (Some(past), Some(root)) = (&self.history, &self.root) {
+                    let change = past.change_of(&[], root).unwrap_or(0);
+                    if change.unsigned_abs() >= history::MIN {
+                        self.status += &format!(
+                            ": {} since the last scan ({}), s sorts by change",
+                            change_text(change),
+                            programs::ago(past.when, SystemTime::now())
+                        );
+                    }
+                }
+            }
+            if self.history.is_none() && self.sort == Sort::Change {
+                self.sort = Sort::Size;
+            }
+            if let Some(root) = &self.root {
+                history::save(&self.root_path, root, SystemTime::now());
             }
             self.sort_all();
             self.select_name(selected.as_deref());
-            self.status = format!("Scanned {} in {seconds:.1} s", job.full.display());
             self.drives = drives::list(); // free space may have changed
         }
         if let Some(job) = &self.deleting
             && let Ok(result) = job.rx.try_recv()
         {
             let job = self.deleting.take().expect("a delete");
-            match result {
-                Ok(()) => {
-                    if let Some(root) = &mut self.root {
-                        scan::remove(root, &job.path, &job.name);
-                    }
-                    self.status = if job.permanent {
-                        format!("Deleted {}: {} freed", job.name, size::format(job.size))
-                    } else {
-                        format!(
-                            "Moved {} ({}) to the Recycle Bin: empty it to get the space back",
-                            job.name,
-                            size::format(job.size)
-                        )
-                    };
-                    self.clamp_selection();
-                }
-                Err(e) => {
-                    self.status = format!("Could not delete {}: {e}", job.name);
-                    // Part of it may be gone: count again.
-                    self.rescan();
-                }
-            }
+            self.deleted(job, result);
             self.drives = drives::list();
         }
         if let Some(cleanup) = &mut self.cleanup
@@ -208,9 +244,72 @@ impl App {
         {
             self.status = message;
             self.drives = drives::list();
+            // Build folders deleted: out of the tree too.
+            if cleanup.kind == cleanup::Kind::Dev
+                && let Some(root) = &mut self.root
+            {
+                for item in cleanup.items.iter().filter(|i| i.target.action == cleanup::Action::Remove && i.size == Some(0)) {
+                    if let Ok(inside) = item.target.path.strip_prefix(&self.root_path) {
+                        let mut names: Vec<String> = inside.iter().map(|n| n.to_string_lossy().into_owned()).collect();
+                        if let Some(name) = names.pop() {
+                            scan::remove(root, &names, &name);
+                        }
+                    }
+                }
+                self.clamp_selection();
+            }
         }
         if let Some(programs) = &mut self.programs {
             programs.poll();
+        }
+        if let Some(dupes) = &mut self.dupes {
+            dupes.poll();
+        }
+    }
+
+    /// Take in a finished delete: out of the tree and the lists, and say how it went.
+    fn deleted(&mut self, job: DeleteJob, results: Vec<Result<(), String>>) {
+        let mut gone = Vec::new();
+        let mut freed = 0;
+        let mut failed = Vec::new();
+        for (item, result) in job.items.iter().zip(results) {
+            match result {
+                Ok(()) => {
+                    if let Some(root) = &mut self.root {
+                        scan::remove(root, &item.folder, &item.name);
+                    }
+                    freed += item.size;
+                    gone.push((item.folder.clone(), item.name.clone()));
+                }
+                Err(e) => failed.push(format!("{}: {e}", item.name)),
+            }
+        }
+        let what = match job.items.as_slice() {
+            [one] => one.name.clone(),
+            items => size::counted(items.len() as u64, if items.iter().all(|i| !i.is_dir) { "file" } else { "item" }),
+        };
+        self.status = match (failed.first(), job.permanent) {
+            (None, true) => format!("Deleted {what}: {} freed", size::format(freed)),
+            (None, false) => format!("Moved {what} ({}) to the Recycle Bin: empty it to get the space back", size::format(freed)),
+            (Some(first), _) if job.items.len() == 1 => format!("Could not delete {first}"),
+            (Some(first), _) => format!(
+                "Could not delete {} of {what} ({} freed). First: {first}",
+                failed.len(),
+                size::format(freed)
+            ),
+        };
+        if let Some(types) = &mut self.types
+            && let Some(node) = self.root.as_ref().and_then(|r| scan::node_at(r, &types.base))
+        {
+            types.refresh(node);
+        }
+        if let Some(dupes) = &mut self.dupes {
+            dupes.remove(&gone);
+        }
+        self.clamp_selection();
+        // Part of a folder may be gone: count it again.
+        if !failed.is_empty() && self.screen == Screen::Tree {
+            self.rescan();
         }
     }
 
@@ -220,6 +319,25 @@ impl App {
             || self.deleting.is_some()
             || self.cleanup.as_ref().is_some_and(|c| c.measuring() || c.cleaning())
             || self.programs.as_ref().is_some_and(Programs::checking)
+            || self.dupes.as_ref().is_some_and(Dupes::searching)
+    }
+
+    /// Space by file type in the folder shown.
+    fn open_types(&mut self) {
+        let Some(node) = self.current() else { return };
+        self.types = Some(Types::new(node, self.path.clone()));
+        self.screen = Screen::Types;
+    }
+
+    /// Look for duplicate files in the folder shown.
+    fn open_dupes(&mut self) {
+        if self.scan.is_some() {
+            self.status = "Wait for the scan to finish (Esc stops it)".into();
+            return;
+        }
+        let Some(node) = self.current() else { return };
+        self.dupes = Some(Dupes::start(&self.root_path, node, self.path.clone()));
+        self.screen = Screen::Dupes;
     }
 
     fn open_programs(&mut self) {
@@ -231,13 +349,27 @@ impl App {
         self.screen = Screen::Programs;
     }
 
-    fn open_cleanup(&mut self) {
+    fn open_cleanup(&mut self, kind: cleanup::Kind) {
         if self.screen == Screen::Cleanup {
             return;
         }
-        // A clean still running is kept, to see it finish.
-        if !self.cleanup.as_ref().is_some_and(Cleanup::cleaning) {
-            self.cleanup = Some(Cleanup::open());
+        match &self.cleanup {
+            // A clean still running is kept, to see it finish.
+            Some(running) if running.cleaning() => {
+                if running.kind != kind {
+                    self.status = "Wait for the cleanup in progress to finish".into();
+                    return;
+                }
+            }
+            _ => {
+                self.cleanup = Some(match kind {
+                    cleanup::Kind::Updates => Cleanup::open(),
+                    cleanup::Kind::Dev => {
+                        let found = self.root.as_ref().map(|root| devcache::find(&self.root_path, root, SystemTime::now()));
+                        Cleanup::dev(found.unwrap_or_default())
+                    }
+                });
+            }
         }
         self.back = self.screen;
         self.screen = Screen::Cleanup;
@@ -260,21 +392,34 @@ impl App {
             }
             Screen::Cleanup => self.cleanup.as_mut().map(|c| (&mut c.state, c.items.len())),
             Screen::Programs => self.programs.as_mut().map(|p| (&mut p.state, p.list.len())),
+            Screen::Types => self.types.as_mut().map(|t| match t.open {
+                Some(open) => (&mut t.files_state, t.kinds[open].biggest.len()),
+                None => (&mut t.state, t.kinds.len()),
+            }),
+            Screen::Dupes => self.dupes.as_mut().map(|d| (&mut d.state, d.lines.len())),
         }
     }
 
     fn sort_all(&mut self) {
         fn sort_tree(node: &mut Node, sort: Sort) {
             match sort {
-                Sort::Size => scan::sort_by_size(&mut node.children),
+                Sort::Size | Sort::Change => scan::sort_by_size(&mut node.children),
                 Sort::Name => scan::sort_by_name(&mut node.children),
             }
             for child in &mut node.children {
                 sort_tree(child, sort);
             }
         }
-        if let Some(root) = &mut self.root {
-            sort_tree(root, self.sort);
+        fn sort_by_change(node: &mut Node, past: Option<&Past>, history: &History) {
+            node.children.sort_by_cached_key(|c| (Reverse(history.change(past, c).unwrap_or(0)), Reverse(c.size)));
+            for child in node.children.iter_mut().filter(|c| c.is_dir) {
+                sort_by_change(child, past.and_then(|p| p.children.get(&child.name)), history);
+            }
+        }
+        let Some(root) = &mut self.root else { return };
+        match &self.history {
+            Some(history) if self.sort == Sort::Change => sort_by_change(root, Some(&history.root), history),
+            _ => sort_tree(root, self.sort),
         }
     }
 
@@ -328,10 +473,10 @@ impl App {
         }
         if let Some(dialog) = &self.dialog {
             match (dialog, key.code) {
-                (Dialog::Delete { permanent }, KeyCode::Char('y') | KeyCode::Enter) => {
-                    let permanent = *permanent;
-                    self.dialog = None;
-                    self.delete_selected(permanent);
+                (Dialog::Delete { .. }, KeyCode::Char('y') | KeyCode::Enter) => {
+                    if let Some(Dialog::Delete { permanent, items }) = self.dialog.take() {
+                        self.delete(items, permanent);
+                    }
                 }
                 (Dialog::Clean, KeyCode::Char('y') | KeyCode::Enter) => {
                     self.dialog = None;
@@ -362,7 +507,10 @@ impl App {
             KeyCode::End | KeyCode::Char('G') => self.move_selection(1_000_000_000),
             _ if self.screen == Screen::Cleanup => self.cleanup_key(key),
             _ if self.screen == Screen::Programs => self.programs_key(key),
-            KeyCode::Char('w') => self.open_cleanup(),
+            _ if self.screen == Screen::Types => self.types_key(key),
+            _ if self.screen == Screen::Dupes => self.dupes_key(key),
+            KeyCode::Char('w') => self.open_cleanup(cleanup::Kind::Updates),
+            KeyCode::Char('c') => self.open_cleanup(cleanup::Kind::Dev),
             KeyCode::Char('p') => self.open_programs(),
             _ if self.screen == Screen::Drives => match key.code {
                 KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
@@ -390,17 +538,24 @@ impl App {
                 None => self.go_up(),
             },
             KeyCode::Char('s') => {
-                self.sort = if self.sort == Sort::Size { Sort::Name } else { Sort::Size };
+                // With a scan before this one: size, change, name.
+                self.sort = match (self.sort, self.history.is_some()) {
+                    (Sort::Size, true) => Sort::Change,
+                    (Sort::Size, false) | (Sort::Change, _) => Sort::Name,
+                    (Sort::Name, _) => Sort::Size,
+                };
                 let selected = self.selected().map(|n| n.name.clone());
                 self.sort_all();
                 self.select_name(selected.as_deref());
             }
+            KeyCode::Char('t') => self.open_types(),
+            KeyCode::Char('f') => self.open_dupes(),
             KeyCode::Char('r') => self.rescan(),
             KeyCode::Char('e') => self.show_in_explorer(),
             KeyCode::Char('d') | KeyCode::Delete if !key.modifiers.contains(KeyModifiers::SHIFT) => {
-                self.ask_delete(false)
+                self.ask_delete_selected(false)
             }
-            KeyCode::Char('D') | KeyCode::Delete => self.ask_delete(true),
+            KeyCode::Char('D') | KeyCode::Delete => self.ask_delete_selected(true),
             _ => {}
         }
     }
@@ -422,7 +577,7 @@ impl App {
                     self.status = format!("Could not open Explorer: {e}");
                 }
             }
-            KeyCode::Esc | KeyCode::Backspace | KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('w') => {
+            KeyCode::Esc | KeyCode::Backspace | KeyCode::Left | KeyCode::Char('h' | 'w' | 'c') => {
                 if cleanup.cleaning() {
                     self.status = "Wait for the cleanup to finish".into();
                 } else {
@@ -472,6 +627,82 @@ impl App {
         }
     }
 
+    fn types_key(&mut self, key: KeyEvent) {
+        let Some(types) = &mut self.types else { return };
+        let Some(open) = types.open else {
+            match key.code {
+                KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
+                    if let Some(row) = types.state.selected().filter(|&r| r < types.kinds.len()) {
+                        types.open = Some(row);
+                        types.files_state = TableState::default().with_selected(Some(0));
+                    }
+                }
+                KeyCode::Esc | KeyCode::Backspace | KeyCode::Left | KeyCode::Char('h' | 't') => {
+                    self.types = None;
+                    self.screen = Screen::Tree;
+                }
+                _ => {}
+            }
+            return;
+        };
+        match key.code {
+            KeyCode::Esc | KeyCode::Backspace | KeyCode::Left | KeyCode::Char('h') => {
+                types.open = None;
+                types.state.select(Some(open));
+            }
+            KeyCode::Char('e') | KeyCode::Enter => {
+                if let Some(file) = types.selected_file() {
+                    let path = dupes::full_path(&self.root_path, file);
+                    if let Err(e) = open_in_explorer(&path) {
+                        self.status = format!("Could not open Explorer: {e}");
+                    }
+                }
+            }
+            KeyCode::Char('d' | 'D') | KeyCode::Delete => {
+                if let Some(file) = types.selected_file() {
+                    let permanent = key.code == KeyCode::Char('D') || key.modifiers.contains(KeyModifiers::SHIFT);
+                    let items = vec![Doomed::file(file)];
+                    self.ask_delete(permanent, items);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn dupes_key(&mut self, key: KeyEvent) {
+        let Some(dupes) = &mut self.dupes else { return };
+        match key.code {
+            KeyCode::Char(' ') | KeyCode::Enter => {
+                if let Err(why) = dupes.toggle() {
+                    self.status = why.into();
+                }
+            }
+            KeyCode::Char('a') => dupes.tick_all_but_one(),
+            KeyCode::Char('e') => {
+                if let Some(file) = dupes.selected_file() {
+                    let path = dupes::full_path(&self.root_path, file);
+                    if let Err(e) = open_in_explorer(&path) {
+                        self.status = format!("Could not open Explorer: {e}");
+                    }
+                }
+            }
+            KeyCode::Char('d' | 'D') | KeyCode::Delete => {
+                let items: Vec<Doomed> = dupes.ticked().map(Doomed::file).collect();
+                if items.is_empty() {
+                    self.status = "Nothing ticked: Space ticks a copy, a ticks all but one of each".into();
+                } else {
+                    let permanent = key.code == KeyCode::Char('D') || key.modifiers.contains(KeyModifiers::SHIFT);
+                    self.ask_delete(permanent, items);
+                }
+            }
+            KeyCode::Esc | KeyCode::Backspace | KeyCode::Left | KeyCode::Char('h' | 'f') => {
+                self.dupes = None;
+                self.screen = Screen::Tree;
+            }
+            _ => {}
+        }
+    }
+
     fn uninstall_selected(&mut self) {
         let Some(program) = self.programs.as_ref().and_then(Programs::selected) else { return };
         self.status = match programs::run_uninstaller(&program.uninstall) {
@@ -510,39 +741,59 @@ impl App {
                 }
             }
             MouseEventKind::Down(MouseButton::Right) if self.screen == Screen::Tree => self.go_up(),
-            MouseEventKind::Down(MouseButton::Right) if matches!(self.screen, Screen::Cleanup | Screen::Programs) => {
+            MouseEventKind::Down(MouseButton::Right)
+                if matches!(self.screen, Screen::Cleanup | Screen::Programs | Screen::Types | Screen::Dupes) =>
+            {
                 self.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
             }
             _ => {}
         }
     }
 
-    fn ask_delete(&mut self, permanent: bool) {
+    fn ask_delete_selected(&mut self, permanent: bool) {
+        let Some(node) = self.selected() else { return };
+        let item = Doomed { folder: self.path.clone(), name: node.name.clone(), size: node.size, files: node.files, is_dir: node.is_dir };
+        self.ask_delete(permanent, vec![item]);
+    }
+
+    fn ask_delete(&mut self, permanent: bool, items: Vec<Doomed>) {
         if self.deleting.is_some() {
             self.status = "Wait for the delete in progress to finish".into();
         } else if self.scan.is_some() {
             self.status = "Wait for the scan to finish (Esc stops it)".into();
-        } else if self.selected().is_some() {
-            self.dialog = Some(Dialog::Delete { permanent });
+        } else if !items.is_empty() {
+            self.dialog = Some(Dialog::Delete { permanent, items });
         }
     }
 
-    fn delete_selected(&mut self, permanent: bool) {
-        let Some(node) = self.selected() else { return };
-        let (name, size, is_dir) = (node.name.clone(), node.size, node.is_dir);
-        let full = self.full_path(&self.path).join(&name);
+    fn delete(&mut self, items: Vec<Doomed>, permanent: bool) {
+        let paths: Vec<(PathBuf, bool)> = items
+            .iter()
+            .map(|i| {
+                let mut full = self.full_path(&i.folder);
+                full.push(&i.name);
+                (full, i.is_dir)
+            })
+            .collect();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let result = if permanent {
-                if is_dir { std::fs::remove_dir_all(&full) } else { std::fs::remove_file(&full) }
-                    .map_err(|e| e.to_string())
-            } else {
-                trash::delete(&full).map_err(|e| e.to_string())
-            };
-            let _ = tx.send(result);
+            let results = paths
+                .iter()
+                .map(|(full, is_dir)| {
+                    if permanent {
+                        if *is_dir { std::fs::remove_dir_all(full) } else { std::fs::remove_file(full) }.map_err(|e| e.to_string())
+                    } else {
+                        trash::delete(full).map_err(|e| e.to_string())
+                    }
+                })
+                .collect();
+            let _ = tx.send(results);
         });
-        self.status = format!("Deleting {name}...");
-        self.deleting = Some(DeleteJob { rx, path: self.path.clone(), name, size, permanent });
+        self.status = match items.as_slice() {
+            [one] => format!("Deleting {}...", one.name),
+            many => format!("Deleting {}...", size::counted(many.len() as u64, "file")),
+        };
+        self.deleting = Some(DeleteJob { rx, items, permanent });
     }
 
     fn show_in_explorer(&mut self) {
@@ -554,6 +805,12 @@ impl App {
             self.status = format!("Could not open Explorer: {e}");
         }
     }
+}
+
+/// "+1.2 GB", "-300 MB".
+pub fn change_text(change: i64) -> String {
+    let sign = if change < 0 { '-' } else { '+' };
+    format!("{sign}{}", size::format(change.unsigned_abs()))
 }
 
 fn spawn_scan(full: PathBuf, path: Vec<String>) -> ScanJob {
@@ -630,6 +887,21 @@ impl App {
         self.cleanup = Some(cleanup);
         self.back = self.screen;
         self.screen = Screen::Cleanup;
+    }
+
+    /// A made-up scan before this one, to show what grew.
+    pub fn demo_history(&mut self, history: History) {
+        self.history = Some(history);
+    }
+
+    pub fn demo_types(&mut self, types: Types) {
+        self.types = Some(types);
+        self.screen = Screen::Types;
+    }
+
+    pub fn demo_dupes(&mut self, dupes: Dupes) {
+        self.dupes = Some(dupes);
+        self.screen = Screen::Dupes;
     }
 
     pub fn demo_programs(&mut self, programs: Programs) {
