@@ -18,16 +18,18 @@ pub struct Node {
     pub is_dir: bool,
     /// The folder couldn't be read (no access), or only partly.
     pub unreadable: bool,
+    /// When it was made, as a Windows FILETIME (0 when not known).
+    pub created: u64,
     pub children: Vec<Node>,
 }
 
 impl Node {
     pub fn file(name: String, size: u64) -> Self {
-        Node { name, size, files: 1, is_dir: false, unreadable: false, children: Vec::new() }
+        Node { name, size, files: 1, is_dir: false, unreadable: false, created: 0, children: Vec::new() }
     }
 
     pub fn dir(name: String, children: Vec<Node>) -> Self {
-        let mut node = Node { name, size: 0, files: 0, is_dir: true, unreadable: false, children };
+        let mut node = Node { name, size: 0, files: 0, is_dir: true, unreadable: false, created: 0, children };
         node.add_up();
         node
     }
@@ -56,10 +58,17 @@ pub struct Progress {
 
 /// Scan `path` (a folder). The root node is named after the whole path.
 pub fn scan(path: &Path, progress: &Progress) -> Node {
-    scan_dir(path, path.display().to_string(), progress)
+    let created = fs::metadata(path).map_or(0, |meta| created(&meta));
+    scan_dir(path, path.display().to_string(), created, progress)
 }
 
-fn scan_dir(path: &Path, name: String, progress: &Progress) -> Node {
+fn scan_dir(path: &Path, name: String, created: u64, progress: &Progress) -> Node {
+    let mut node = scan_entries(path, name, progress);
+    node.created = created;
+    node
+}
+
+fn scan_entries(path: &Path, name: String, progress: &Progress) -> Node {
     if progress.cancel.load(Ordering::Relaxed) {
         return Node::dir(name, Vec::new());
     }
@@ -90,15 +99,17 @@ fn scan_dir(path: &Path, name: String, progress: &Progress) -> Node {
         }
         let name = entry.file_name().to_string_lossy().into_owned();
         if meta.is_dir() {
-            dirs.push((entry.path(), name));
+            dirs.push((entry.path(), name, created(&meta)));
         } else {
             let size = if online_only(&meta) { 0 } else { meta.len() };
             progress.files.fetch_add(1, Ordering::Relaxed);
             progress.bytes.fetch_add(size, Ordering::Relaxed);
-            children.push(Node::file(name, size));
+            let mut file = Node::file(name, size);
+            file.created = created(&meta);
+            children.push(file);
         }
     }
-    let subdirs: Vec<Node> = dirs.into_par_iter().map(|(path, name)| scan_dir(&path, name, progress)).collect();
+    let subdirs: Vec<Node> = dirs.into_par_iter().map(|(path, name, created)| scan_dir(&path, name, created, progress)).collect();
     children.extend(subdirs);
     sort_by_size(&mut children);
     let mut node = Node::dir(name, children);
@@ -117,6 +128,42 @@ fn online_only(meta: &fs::Metadata) -> bool {
 #[cfg(not(windows))]
 fn online_only(_meta: &fs::Metadata) -> bool {
     false
+}
+
+/// On Windows this comes with the directory listing too.
+#[cfg(windows)]
+fn created(meta: &fs::Metadata) -> u64 {
+    use std::os::windows::fs::MetadataExt;
+    meta.creation_time()
+}
+
+#[cfg(not(windows))]
+fn created(_meta: &fs::Metadata) -> u64 {
+    0
+}
+
+/// A FILETIME as a local day/month/year, like "15/04/2023". Empty when not known.
+#[cfg(windows)]
+pub fn created_date(filetime: u64) -> String {
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    if filetime == 0 {
+        return String::new();
+    }
+    let filetime = FILETIME { dwLowDateTime: filetime as u32, dwHighDateTime: (filetime >> 32) as u32 };
+    // SAFETY: plain structs, filled by Windows.
+    let (mut utc, mut local): (SYSTEMTIME, SYSTEMTIME) = unsafe { (std::mem::zeroed(), std::mem::zeroed()) };
+    // The time zone rules of that date, summer time included.
+    let ok = unsafe { FileTimeToSystemTime(&filetime, &mut utc) != 0 && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) != 0 };
+    if !ok {
+        return String::new();
+    }
+    format!("{:02}/{:02}/{:04}", local.wDay, local.wMonth, local.wYear)
+}
+
+#[cfg(not(windows))]
+pub fn created_date(_filetime: u64) -> String {
+    String::new()
 }
 
 /// Biggest first; same size by name.
@@ -220,6 +267,17 @@ mod tests {
         assert_eq!(root.children[0].name, "big");
         assert_eq!(root.children[0].size, 4000);
         assert_eq!(root.children[0].children[0].name, "inner");
+        // Files and folders know when they were made.
+        assert!(root.created != 0 && root.children[0].created != 0 && root.children[1].created != 0);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn creation_dates_are_day_month_year() {
+        // 15 April 2023 at noon UTC: the same day in every time zone.
+        let filetime = (1_681_560_000 + 11_644_473_600) * 10_000_000;
+        assert_eq!(created_date(filetime), "15/04/2023");
+        assert_eq!(created_date(0), "");
     }
 
     #[test]

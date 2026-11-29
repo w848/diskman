@@ -165,7 +165,21 @@ fn drives() -> Vec<Drive> {
 }
 
 fn c_drive() -> Node {
-    let folder = |name: &str, size: u64, files: u64| Node { name: name.into(), size, files, is_dir: true, unreadable: false, children: Vec::new() };
+    let mut root = c_drive_undated();
+    made_up_dates(&mut root);
+    root
+}
+
+/// A creation date for everything, from its name: between 2021 and 2025.
+fn made_up_dates(node: &mut Node) {
+    let seed = node.name.bytes().fold(7u64, |h, b| h.wrapping_mul(31).wrapping_add(u64::from(b)));
+    let unix = 1_609_459_200 + (seed % 1_800) * 86_400 + 12 * 3_600;
+    node.created = (unix + 11_644_473_600) * 10_000_000;
+    node.children.iter_mut().for_each(made_up_dates);
+}
+
+fn c_drive_undated() -> Node {
+    let folder = |name: &str, size: u64, files: u64| Node { name: name.into(), size, files, is_dir: true, unreadable: false, created: 0, children: Vec::new() };
     let file = |name: &str, size: u64| Node::file(name.into(), size);
     let with = |name: &str, children: Vec<Node>| Node::dir(name.into(), children);
     with(

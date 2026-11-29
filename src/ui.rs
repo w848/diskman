@@ -12,6 +12,7 @@ use crate::app::{self, App, Dialog, Doomed, Screen, Sort};
 use crate::cleanup::{Action, Kind};
 use crate::dupes;
 use crate::history;
+use crate::scan;
 use crate::programs::{self, UNUSED_DAYS};
 use crate::size;
 use crate::types;
@@ -156,6 +157,8 @@ fn draw_tree(frame: &mut Frame, app: &mut App, title: Rect, summary: Rect, list:
     let total = current.size.max(1) as f64;
     let history = app.history.as_ref();
     let past = history.and_then(|h| h.at(&app.path));
+    // The date only when the names still have room.
+    let dated = list.width >= 90;
     let rows: Vec<Row> = current
         .children
         .iter()
@@ -180,6 +183,9 @@ fn draw_tree(frame: &mut Frame, app: &mut App, title: Rect, summary: Rect, list:
             if let Some(history) = history {
                 cells.push(change_cell(history.change(past, node)));
             }
+            if dated {
+                cells.push(Cell::from(scan::created_date(node.created)).fg(DIM));
+            }
             cells.push(Cell::from(name));
             Row::new(cells)
         })
@@ -193,6 +199,10 @@ fn draw_tree(frame: &mut Frame, app: &mut App, title: Rect, summary: Rect, list:
         widths.push(Constraint::Length(9));
         let change = if app.sort == Sort::Change { "Change ▼" } else { "Change" };
         header.push(Cell::from(Line::from(change).alignment(Alignment::Right)));
+    }
+    if dated {
+        widths.push(Constraint::Length(10));
+        header.push(Cell::from("Created"));
     }
     widths.push(Constraint::Fill(1));
     header.push(Cell::from(name));

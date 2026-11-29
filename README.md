@@ -71,6 +71,8 @@ Run it as administrator to scan protected system folders and to use the Windows 
 
 You can also use the mouse. Click to select, double-click to open, right-click to go back, and scroll with the wheel.
 
+Each file and folder also shows the day it was created, as day/month/year. In a narrow window, this column is hidden to leave room for the names.
+
 Every delete asks you to confirm first. After a delete, the folder sizes update without a rescan.
 
 ## What grew since the last scan
