@@ -9,6 +9,7 @@ mod demo;
 mod devcache;
 mod drives;
 mod dupes;
+mod guard;
 mod history;
 mod programs;
 mod scan;

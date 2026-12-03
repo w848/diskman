@@ -17,6 +17,7 @@ use crate::cleanup::{self, Cleanup};
 use crate::devcache;
 use crate::drives::{self, Drive};
 use crate::dupes::{self, Dupes};
+use crate::guard::{self, Owner};
 use crate::history::{self, History, Past};
 use crate::programs::{self, Programs};
 use crate::scan::{self, Node, Progress};
@@ -62,7 +63,8 @@ impl Doomed {
 }
 
 pub enum Dialog {
-    Delete { permanent: bool, items: Vec<Doomed> },
+    /// `owners`: the installed programs this would break.
+    Delete { permanent: bool, items: Vec<Doomed>, owners: Vec<Owner> },
     /// Delete the ticked Windows Update files?
     Clean,
     /// Run the selected program's uninstaller?
@@ -473,8 +475,19 @@ impl App {
         }
         if let Some(dialog) = &self.dialog {
             match (dialog, key.code) {
+                // An installed program: Enter is the safe answer, only y deletes.
+                (Dialog::Delete { owners, .. }, KeyCode::Enter) if !owners.is_empty() => self.dialog = None,
+                (Dialog::Delete { items, owners, .. }, KeyCode::Char('u')) => {
+                    if let Some((name, command)) = uninstall_instead(items, owners) {
+                        self.status = match programs::run_uninstaller(command) {
+                            Ok(()) => format!("The uninstaller of {name} is open: when it's done, press r to scan again"),
+                            Err(e) => format!("Could not start the uninstaller of {name}: {e}"),
+                        };
+                        self.dialog = None;
+                    }
+                }
                 (Dialog::Delete { .. }, KeyCode::Char('y') | KeyCode::Enter) => {
-                    if let Some(Dialog::Delete { permanent, items }) = self.dialog.take() {
+                    if let Some(Dialog::Delete { permanent, items, .. }) = self.dialog.take() {
                         self.delete(items, permanent);
                     }
                 }
@@ -762,7 +775,9 @@ impl App {
         } else if self.scan.is_some() {
             self.status = "Wait for the scan to finish (Esc stops it)".into();
         } else if !items.is_empty() {
-            self.dialog = Some(Dialog::Delete { permanent, items });
+            let paths: Vec<PathBuf> = items.iter().map(|i| self.full_path(&i.folder).join(&i.name)).collect();
+            let owners = guard::check(paths.iter().map(PathBuf::as_path));
+            self.dialog = Some(Dialog::Delete { permanent, items, owners });
         }
     }
 
@@ -804,6 +819,15 @@ impl App {
         if let Err(e) = open_in_explorer(&target) {
             self.status = format!("Could not open Explorer: {e}");
         }
+    }
+}
+
+/// The program to uninstall instead of deleting `items`: its name and command,
+/// when one thing is deleted and it's one program's.
+pub fn uninstall_instead<'a>(items: &[Doomed], owners: &'a [Owner]) -> Option<(&'a str, &'a str)> {
+    match (items, owners) {
+        ([_], [owner]) => Some((&owner.name, owner.uninstall.as_deref()?)),
+        _ => None,
     }
 }
 
@@ -908,5 +932,56 @@ impl App {
         self.programs = Some(programs);
         self.back = self.screen;
         self.screen = Screen::Programs;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::guard::Relation;
+
+    fn asking(owners: Vec<Owner>) -> App {
+        let mut app = App::new(None);
+        let item = Doomed { folder: Vec::new(), name: "nothing-here".into(), size: 1, files: 1, is_dir: true };
+        app.root_path = std::env::temp_dir().join("diskman-test-missing");
+        app.dialog = Some(Dialog::Delete { permanent: true, items: vec![item], owners });
+        app
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    fn owner(uninstall: Option<&str>) -> Owner {
+        Owner { name: "App".into(), relation: Relation::Is, uninstall: uninstall.map(str::to_owned) }
+    }
+
+    #[test]
+    fn enter_never_deletes_an_installed_program() {
+        let mut app = asking(vec![owner(None)]);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.dialog.is_none() && app.deleting.is_none());
+        // u does nothing without an uninstaller.
+        let mut app = asking(vec![owner(None)]);
+        press(&mut app, KeyCode::Char('u'));
+        assert!(app.dialog.is_some() && app.deleting.is_none());
+        press(&mut app, KeyCode::Char('y'));
+        assert!(app.dialog.is_none() && app.deleting.is_some());
+    }
+
+    #[test]
+    fn enter_still_deletes_the_rest() {
+        let mut app = asking(Vec::new());
+        press(&mut app, KeyCode::Enter);
+        assert!(app.dialog.is_none() && app.deleting.is_some());
+    }
+
+    #[test]
+    fn uninstalling_instead_needs_one_program() {
+        let item = Doomed { folder: Vec::new(), name: "a".into(), size: 1, files: 1, is_dir: true };
+        let app = owner(Some("uninst.exe"));
+        assert_eq!(uninstall_instead(&[item.clone()], &[app.clone()]), Some(("App", "uninst.exe")));
+        assert_eq!(uninstall_instead(&[item.clone()], &[app.clone(), app.clone()]), None);
+        assert_eq!(uninstall_instead(&[item.clone(), item], &[app]), None);
     }
 }

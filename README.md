@@ -73,7 +73,7 @@ You can also use the mouse. Click to select, double-click to open, right-click t
 
 Each file and folder also shows the day it was created, as day/month/year. In a narrow window, this column is hidden to leave room for the names.
 
-Every delete asks you to confirm first. After a delete, the folder sizes update without a rescan.
+Every delete asks you to confirm first. If what you delete is an installed program, contains one or is part of one, diskman names it and can open its uninstaller instead (`u`). Programs that Windows doesn't list, such as most portable apps, aren't recognized unless they're in the registry's startup list. After a delete, the folder sizes update without a rescan.
 
 ## What grew since the last scan
 

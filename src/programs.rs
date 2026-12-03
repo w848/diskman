@@ -17,6 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ratatui::widgets::TableState;
 use rayon::prelude::*;
 
+use crate::guard::{Installed, Startup};
 use crate::scan::{self, Progress};
 
 /// Not used in this long: worth a look.
@@ -192,6 +193,49 @@ fn installed() -> Vec<Program> {
 
 #[cfg(not(windows))]
 fn installed() -> Vec<Program> {
+    Vec::new()
+}
+
+/// The installed programs whose folder is known, to warn before deleting one.
+pub fn folders() -> Vec<Installed> {
+    let generic = generic_folders();
+    installed()
+        .into_iter()
+        .filter_map(|p| {
+            let folder = own_folder(&p, &generic)?.to_string_lossy().into_owned();
+            Some(Installed { name: p.name, folder, uninstall: p.uninstall })
+        })
+        .collect()
+}
+
+/// The programs in the registry's Run keys, which start with Windows.
+#[cfg(windows)]
+pub fn startup() -> Vec<Startup> {
+    use winreg::RegKey;
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY};
+
+    const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    let roots = [
+        (HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY),
+        (HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY),
+        (HKEY_CURRENT_USER, KEY_WOW64_64KEY),
+    ];
+    let mut list = Vec::new();
+    for (root, view) in roots {
+        let Ok(run) = RegKey::predef(root).open_subkey_with_flags(RUN, KEY_READ | view) else { continue };
+        for name in run.enum_values().flatten().map(|(name, _)| name) {
+            let Ok(command) = run.get_value::<String, _>(&name) else { continue };
+            let exe = split_command(&expand_env(&command)).0;
+            if Path::new(&exe).is_absolute() {
+                list.push(Startup { name, exe });
+            }
+        }
+    }
+    list
+}
+
+#[cfg(not(windows))]
+pub fn startup() -> Vec<Startup> {
     Vec::new()
 }
 

@@ -11,6 +11,7 @@ use ratatui::widgets::{Block, BorderType, Cell, Clear, Paragraph, Row, Table, Wr
 use crate::app::{self, App, Dialog, Doomed, Screen, Sort};
 use crate::cleanup::{Action, Kind};
 use crate::dupes;
+use crate::guard::{Owner, Relation};
 use crate::history;
 use crate::scan;
 use crate::programs::{self, UNUSED_DAYS};
@@ -46,7 +47,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     frame.render_widget(Paragraph::new(app.status.as_str()).fg(Color::Yellow), status);
     match &app.dialog {
-        Some(Dialog::Delete { permanent, items }) => draw_delete(frame, items, *permanent),
+        Some(Dialog::Delete { permanent, items, owners }) => draw_delete(frame, items, owners, *permanent),
         Some(Dialog::Clean) => draw_clean(frame, app),
         Some(Dialog::Uninstall) => draw_uninstall(frame, app),
         Some(Dialog::Help) => draw_help(frame),
@@ -285,7 +286,27 @@ fn describe(item: &Doomed) -> String {
     }
 }
 
-fn draw_delete(frame: &mut Frame, items: &[Doomed], permanent: bool) {
+/// The programs a delete would break, and what to do instead.
+fn warning(items: &[Doomed], owners: &[Owner]) -> Vec<Line<'static>> {
+    let one = items.len() == 1;
+    let mut lines = vec![Line::from("")];
+    for owner in owners.iter().take(4) {
+        let name = shorten(&owner.name, 40);
+        lines.push(Line::from(match (owner.relation, one) {
+            (Relation::Is, true) => format!("This is {name}, an installed program."),
+            (Relation::Contains, true) => format!("This contains {name}, a program."),
+            (Relation::PartOf, true) => format!("This is part of {name}, a program."),
+            (_, false) => format!("Some of this belongs to {name}, a program."),
+        }).bold().fg(RED));
+    }
+    if owners.len() > 4 {
+        lines.push(Line::from(format!("and {} more programs", owners.len() - 4)).bold().fg(RED));
+    }
+    lines.push(Line::from("Deleting it may break the program and leave parts behind.").fg(DIM));
+    lines
+}
+
+fn draw_delete(frame: &mut Frame, items: &[Doomed], owners: &[Owner], permanent: bool) {
     let mut what: Vec<Line> = items.iter().take(6).map(|i| Line::from(describe(i)).fg(DIR)).collect();
     if items.len() > 6 {
         what.push(Line::from(format!("and {} more", items.len() - 6)).fg(DIR));
@@ -305,17 +326,21 @@ fn draw_delete(frame: &mut Frame, items: &[Doomed], permanent: bool) {
     };
     let mut text = vec![Line::from(question).bold(), Line::from("")];
     text.extend(what);
-    text.extend([
-        Line::from(""),
-        Line::from(note).fg(DIM),
-        Line::from(""),
-        Line::from(vec![
-            Span::from(" y ").fg(Color::Black).bg(color),
-            Span::from(" yes    "),
-            Span::from(" n ").fg(Color::Black).bg(DIM),
-            Span::from(" no"),
-        ]),
+    if !owners.is_empty() {
+        text.extend(warning(items, owners));
+    }
+    let mut keys = Vec::new();
+    if app::uninstall_instead(items, owners).is_some() {
+        keys.extend([Span::from(" u ").fg(Color::Black).bg(GREEN), Span::from(" uninstall    ")]);
+    }
+    let (yes, no) = if owners.is_empty() { (" yes    ", " no") } else { (" delete anyway    ", " cancel (Enter)") };
+    keys.extend([
+        Span::from(" y ").fg(Color::Black).bg(color),
+        Span::from(yes),
+        Span::from(" n ").fg(Color::Black).bg(DIM),
+        Span::from(no),
     ]);
+    text.extend([Line::from(""), Line::from(note).fg(DIM), Line::from(""), Line::from(keys)]);
     let popup = centered(frame.area(), 72, text.len() as u16 + 2);
     frame.render_widget(Clear, popup);
     frame.render_widget(
