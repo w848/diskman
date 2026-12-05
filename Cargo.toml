@@ -10,8 +10,13 @@ fontdue = { version = "0.9.5", optional = true }
 ratatui = "0.30.2"
 rayon = "1.12.0"
 trash = "5.4.0"
+
+[target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Com", "Win32_System_Time"] }
 winreg = "0.56.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2.191"
 
 [features]
 # Draws the README's demo GIF from made-up data:

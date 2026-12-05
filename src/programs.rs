@@ -432,6 +432,7 @@ fn own_folder(program: &Program, generic: &[String]) -> Option<PathBuf> {
 }
 
 /// "C:\App\app.exe,0" or "\"C:\App\app.exe\"": the program file, if it's one.
+#[cfg_attr(not(windows), allow(dead_code))] // for what Windows' registry says
 fn exe_of_icon(icon: &str) -> Option<PathBuf> {
     let path = icon.trim().trim_matches('"');
     let path = match path.rsplit_once(',') {
@@ -539,6 +540,7 @@ fn documents() -> PathBuf {
 }
 
 /// "%ProgramFiles%\App" with the variables filled in.
+#[cfg_attr(not(windows), allow(dead_code))] // for what Windows' registry says
 fn expand_env(text: &str) -> String {
     let mut out = String::new();
     let mut rest = text;
@@ -556,6 +558,7 @@ fn expand_env(text: &str) -> String {
     out
 }
 
+#[cfg_attr(not(windows), allow(dead_code))] // for what Windows' registry says
 fn rot13(text: &str) -> String {
     text.chars()
         .map(|c| match c {
@@ -567,6 +570,7 @@ fn rot13(text: &str) -> String {
 }
 
 /// "{7C5A40EF-...}\App\app.exe" with the known folder's real path.
+#[cfg_attr(not(windows), allow(dead_code))] // for what Windows' registry says
 fn resolve_known_folder(path: &str) -> String {
     const FOLDERS: [(&str, &str, &str); 12] = [
         ("{6D809377-6AF0-444B-8957-A3773F02200E}", "ProgramW6432", ""),
@@ -593,6 +597,7 @@ fn resolve_known_folder(path: &str) -> String {
 }
 
 /// A Windows FILETIME (100 ns since 1601); 0 means never.
+#[cfg_attr(not(windows), allow(dead_code))] // for what Windows' registry says
 fn from_filetime(filetime: u64) -> Option<SystemTime> {
     const TO_UNIX: u64 = 116_444_736_000_000_000;
     (filetime > TO_UNIX).then(|| UNIX_EPOCH + Duration::from_nanos((filetime - TO_UNIX) * 100))
@@ -614,6 +619,7 @@ pub fn ago(time: SystemTime, now: SystemTime) -> String {
 }
 
 /// "20230415" from the registry.
+#[cfg_attr(not(windows), allow(dead_code))] // for what Windows' registry says
 fn parse_date(text: &str) -> Option<SystemTime> {
     let digits = text.get(..8).filter(|d| d.bytes().all(|b| b.is_ascii_digit()))?;
     let (y, m, d): (i64, u32, u32) = (digits[..4].parse().ok()?, digits[4..6].parse().ok()?, digits[6..].parse().ok()?);

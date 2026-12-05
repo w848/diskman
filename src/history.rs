@@ -1,7 +1,8 @@
 //! What the last scan of a folder found, to show what grew since.
 //!
 //! After each scan, the files and folders of 1 MB or more are saved in
-//! `%LOCALAPPDATA%\diskman\history`, one file per scanned folder. The next
+//! `%LOCALAPPDATA%\diskman\history` (`~/Library/Application Support/diskman/history`
+//! on macOS), one file per scanned folder. The next
 //! scan of the same folder compares with it.
 
 use std::collections::HashMap;
@@ -58,9 +59,26 @@ impl History {
     }
 }
 
+/// Where diskman keeps its files: `%LOCALAPPDATA%` on Windows,
+/// `~/Library/Application Support` on macOS, `~/.local/share` elsewhere.
+fn data_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        return std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    }
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    if cfg!(target_os = "macos") {
+        Some(home.join("Library/Application Support"))
+    } else {
+        Some(std::env::var_os("XDG_DATA_HOME").map_or_else(|| home.join(".local/share"), PathBuf::from))
+    }
+}
+
 /// Where the history of the scans of `root` is kept.
 fn file_for(root: &Path) -> Option<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")?;
+    let base = data_dir()?;
+    // The same folder given as "." or "Projects": one history. Not on Windows,
+    // where it would add \\?\ and rename the histories already saved.
+    let root = if cfg!(windows) { root.to_path_buf() } else { fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()) };
     let name: String = root
         .display()
         .to_string()
@@ -68,7 +86,7 @@ fn file_for(root: &Path) -> Option<PathBuf> {
         .chars()
         .map(|c| if c.is_alphanumeric() || c == '-' || c == '.' { c } else { '_' })
         .collect();
-    Some(PathBuf::from(base).join(r"diskman\history").join(format!("{name}.txt")))
+    Some(base.join("diskman").join("history").join(format!("{name}.txt")))
 }
 
 pub fn load(root: &Path) -> Option<History> {

@@ -855,7 +855,15 @@ fn open_in_explorer(path: &Path) -> std::io::Result<()> {
     std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", path.display())).spawn().map(drop)
 }
 
-#[cfg(not(windows))]
+/// Finder, with the file or folder selected.
+#[cfg(target_os = "macos")]
+fn open_in_explorer(path: &Path) -> std::io::Result<()> {
+    use std::process::{Command, Stdio};
+    // Nothing printed over the screen if it fails.
+    Command::new("open").arg("-R").arg(path).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(drop)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn open_in_explorer(path: &Path) -> std::io::Result<()> {
     std::process::Command::new("xdg-open").arg(path.parent().unwrap_or(path)).spawn().map(drop)
 }

@@ -480,6 +480,16 @@ fn remove_tree(path: &Path, keep_root: bool, progress: &Progress, errors: &mut E
     if let Ok(mut current) = progress.current.try_lock() {
         *current = path.display().to_string();
     }
+    // On macOS and Linux what's in a folder goes only if the folder can be
+    // written: Go's module cache, for one, has none that can.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        if mode & 0o300 != 0o300 {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o300));
+        }
+    }
     match fs::read_dir(path) {
         Ok(entries) => {
             for entry in entries {
@@ -567,6 +577,26 @@ mod tests {
         assert_eq!(last_percent(b"no progress yet"), None);
         let failed = b"[==== 20.0% ====]\r\nError: 0x800f0806\r\n\r\nThe operation could not be completed due to pending operations.\r\n";
         assert_eq!(last_line(failed).as_deref(), Some("The operation could not be completed due to pending operations."));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn read_only_folders_are_emptied_too() {
+        // Go keeps its modules like this: folders without write permission.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("diskman_readonly_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("mod/pkg@v1")).unwrap();
+        fs::write(dir.join("mod/pkg@v1/a.go"), b"package a").unwrap();
+        for p in ["mod/pkg@v1/a.go", "mod/pkg@v1", "mod"] {
+            let mode = if p.ends_with(".go") { 0o444 } else { 0o555 };
+            fs::set_permissions(dir.join(p), fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let mut errors = Errors::default();
+        remove_tree(&dir.join("mod"), true, &Progress::default(), &mut errors);
+        assert_eq!(errors.count, 0, "{:?}", errors.first);
+        assert_eq!(fs::read_dir(dir.join("mod")).unwrap().count(), 0);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

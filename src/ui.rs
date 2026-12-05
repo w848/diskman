@@ -85,7 +85,7 @@ fn draw_drives(frame: &mut Frame, app: &mut App, title: Rect, summary: Rect, lis
     let rows = app.drives.iter().map(|d| {
         let fraction = if d.total == 0 { 0.0 } else { d.used() as f64 / d.total as f64 };
         Row::new(vec![
-            Cell::from(format!("{} {}", &d.root[..2], d.label)).bold(),
+            Cell::from(d.title()).bold(),
             Cell::from(size::bar(fraction, 24)).fg(bar_color(fraction)).bg(Color::Rgb(0x2c, 0x31, 0x3a)),
             Cell::from(format!("{:>3.0}%", fraction * 100.0)),
             Cell::from(format!("{:>9} free", size::format(d.free))),
@@ -130,7 +130,7 @@ fn draw_tree(frame: &mut Frame, app: &mut App, title: Rect, summary: Rect, list:
         Span::from(format!(" in {}", size::counted(current.files, "file"))),
     ];
     if let Some(drive) = app.drive() {
-        text.push(Span::from(format!("   drive {} {} free of {}", &drive.root[..2], size::format(drive.free), size::format(drive.total))).fg(DIM));
+        text.push(Span::from(format!("   drive {} {} free of {}", drive.name(), size::format(drive.free), size::format(drive.total))).fg(DIM));
         // At the root of a drive: what the scan couldn't see (protected system folders).
         if app.path.is_empty() && app.root_path.as_os_str().len() <= 3 && app.scan.is_none() {
             let unseen = drive.used().saturating_sub(current.size);
@@ -166,7 +166,7 @@ fn draw_tree(frame: &mut Frame, app: &mut App, title: Rect, summary: Rect, list:
         .map(|node| {
             let fraction = node.size as f64 / total;
             let name = if node.is_dir {
-                let mut spans = vec![Span::from(format!("{}\\", node.name)).fg(DIR).bold()];
+                let mut spans = vec![Span::from(format!("{}{}", node.name, std::path::MAIN_SEPARATOR)).fg(DIR).bold()];
                 if node.unreadable {
                     spans.push(Span::from("  (not readable)").fg(Color::Rgb(0xe0, 0x6c, 0x75)));
                 } else {
@@ -280,7 +280,7 @@ fn change_cell(change: Option<i64>) -> Cell<'static> {
 
 fn describe(item: &Doomed) -> String {
     if item.is_dir {
-        format!("{}\\  ({}, {})", item.name, size::format(item.size), size::counted(item.files, "file"))
+        format!("{}{}  ({}, {})", item.name, std::path::MAIN_SEPARATOR, size::format(item.size), size::counted(item.files, "file"))
     } else {
         format!("{}  ({})", item.name, size::format(item.size))
     }

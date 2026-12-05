@@ -137,9 +137,15 @@ fn created(meta: &fs::Metadata) -> u64 {
     meta.creation_time()
 }
 
+/// Kept as a Windows FILETIME too (100 ns since 1601), so the tree and the
+/// history are the same everywhere.
 #[cfg(not(windows))]
-fn created(_meta: &fs::Metadata) -> u64 {
-    0
+fn created(meta: &fs::Metadata) -> u64 {
+    const UNIX_TO_FILETIME: u64 = 116_444_736_000_000_000;
+    meta.created()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| UNIX_TO_FILETIME + (d.as_nanos() / 100) as u64)
 }
 
 /// A FILETIME as a local day/month/year, like "15/04/2023". Empty when not known.
@@ -161,7 +167,23 @@ pub fn created_date(filetime: u64) -> String {
     format!("{:02}/{:02}/{:04}", local.wDay, local.wMonth, local.wYear)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn created_date(filetime: u64) -> String {
+    const UNIX_TO_FILETIME: u64 = 116_444_736_000_000_000;
+    if filetime <= UNIX_TO_FILETIME {
+        return String::new();
+    }
+    let seconds = ((filetime - UNIX_TO_FILETIME) / 10_000_000) as libc::time_t;
+    // SAFETY: plain structs; localtime_r fills `local` and keeps no pointer.
+    let mut local: libc::tm = unsafe { std::mem::zeroed() };
+    // The time zone rules of that date, summer time included.
+    if unsafe { libc::localtime_r(&seconds, &mut local) }.is_null() {
+        return String::new();
+    }
+    format!("{:02}/{:02}/{:04}", local.tm_mday, local.tm_mon + 1, local.tm_year + 1900)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn created_date(_filetime: u64) -> String {
     String::new()
 }
@@ -272,7 +294,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn creation_dates_are_day_month_year() {
         // 15 April 2023 at noon UTC: the same day in every time zone.
         let filetime = (1_681_560_000 + 11_644_473_600) * 10_000_000;

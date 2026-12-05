@@ -168,7 +168,7 @@ impl Types {
 pub fn relative(file: &FileRef, base: &[String]) -> String {
     let mut parts: Vec<&str> = file.folder.iter().skip(base.len()).map(String::as_str).collect();
     parts.push(&file.name);
-    parts.join("\\")
+    parts.join(std::path::MAIN_SEPARATOR_STR)
 }
 
 #[cfg(test)]
@@ -194,7 +194,7 @@ mod tests {
         assert_eq!((videos.size, videos.files), (1000, 2));
         assert_eq!(videos.exts, [("mkv".to_owned(), 700), ("mp4".to_owned(), 300)]);
         assert_eq!(videos.biggest[0].name, "a.MKV");
-        assert_eq!(relative(&videos.biggest[0], &[]), r"Films\a.MKV");
+        assert_eq!(relative(&videos.biggest[0], &[]), format!("Films{}a.MKV", std::path::MAIN_SEPARATOR));
         // No extension: "README" and ".gitignore".
         assert_eq!(types.kinds[3].files, 2);
     }

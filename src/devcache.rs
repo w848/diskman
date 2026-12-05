@@ -21,9 +21,18 @@ pub const OLD_DAYS: u64 = 90;
 /// Stores that offline builds rely on (Maven, NuGet packages, Go modules)
 /// start unticked.
 pub fn caches() -> Vec<Target> {
+    known_caches()
+        .into_iter()
+        .filter(|(_, path, _)| path.is_dir())
+        .map(|(label, path, safe)| Target { label: label.into(), path, action: Action::Empty, safe })
+        .collect()
+}
+
+#[cfg(windows)]
+fn known_caches() -> Vec<(&'static str, PathBuf, bool)> {
     let env = |name: &str| std::env::var_os(name).map(PathBuf::from);
     let (Some(local), Some(home)) = (env("LOCALAPPDATA"), env("USERPROFILE")) else { return Vec::new() };
-    let all: [(&str, PathBuf, bool); 13] = [
+    vec![
         ("npm cache", local.join("npm-cache"), true),
         ("Yarn cache", local.join(r"Yarn\Cache"), true),
         ("pip cache", local.join(r"pip\Cache"), true),
@@ -37,11 +46,32 @@ pub fn caches() -> Vec<Target> {
         ("NuGet packages (restored again at the next build)", home.join(r".nuget\packages"), false),
         ("Go modules (downloaded again at the next build)", home.join(r"go\pkg\mod"), false),
         ("Composer cache", local.join(r"Composer\cache"), true),
-    ];
-    all.into_iter()
-        .filter(|(_, path, _)| path.is_dir())
-        .map(|(label, path, safe)| Target { label: label.into(), path, action: Action::Empty, safe })
-        .collect()
+    ]
+}
+
+/// The same tools keep their caches in ~/Library/Caches or in dot folders.
+#[cfg(not(windows))]
+fn known_caches() -> Vec<(&'static str, PathBuf, bool)> {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else { return Vec::new() };
+    let caches = home.join("Library/Caches");
+    vec![
+        ("npm cache", home.join(".npm/_cacache"), true),
+        ("Yarn cache", caches.join("Yarn"), true),
+        ("pip cache", caches.join("pip"), true),
+        ("uv cache", home.join(".cache/uv"), true),
+        ("Cargo downloaded crates", home.join(".cargo/registry/cache"), true),
+        ("Cargo unpacked crates", home.join(".cargo/registry/src"), true),
+        ("Gradle cache", home.join(".gradle/caches"), true),
+        ("NuGet download cache", home.join(".local/share/NuGet/http-cache"), true),
+        ("Go build cache", caches.join("go-build"), true),
+        ("Homebrew downloads", caches.join("Homebrew"), true),
+        ("CocoaPods cache", caches.join("CocoaPods"), true),
+        ("Xcode builds (DerivedData)", home.join("Library/Developer/Xcode/DerivedData"), true),
+        ("Maven packages (downloaded again at the next build)", home.join(".m2/repository"), false),
+        ("NuGet packages (restored again at the next build)", home.join(".nuget/packages"), false),
+        ("Go modules (downloaded again at the next build)", home.join("go/pkg/mod"), false),
+        ("Composer cache", caches.join("composer"), true),
+    ]
 }
 
 /// A build folder found: its target, and its size and files from the scan.
@@ -84,8 +114,12 @@ fn skipped(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.starts_with('.')
         || lower.starts_with('$')
+        // A macOS app: its node_modules is part of it.
+        || lower.ends_with(".app")
         || ["appdata", "program files", "program files (x86)", "programdata", "windows", "scoop", "node_modules", "steamapps"]
             .contains(&lower.as_str())
+        // Apps' own files on macOS. Only there: on Windows "Library" can be a projects folder.
+        || (cfg!(target_os = "macos") && ["library", "applications", "system"].contains(&lower.as_str()))
 }
 
 /// The build folders in the scanned folder `root` (at `root_path` on the disk).
@@ -157,19 +191,14 @@ mod tests {
                 dir("ml", vec![dir(".venv", vec![file("pyvenv.cfg")])]),
             ],
         );
-        let found = find(Path::new("Z:\\nowhere"), &root, SystemTime::now());
-        let mut paths: Vec<String> = found.iter().map(|f| f.target.path.display().to_string()).collect();
+        let base = Path::new("Z:\\nowhere");
+        let found = find(base, &root, SystemTime::now());
+        let mut paths: Vec<PathBuf> = found.iter().map(|f| f.target.path.clone()).collect();
         paths.sort();
-        assert_eq!(
-            paths,
-            [
-                r"Z:\nowhere\api\bin",
-                r"Z:\nowhere\api\obj",
-                r"Z:\nowhere\ml\.venv",
-                r"Z:\nowhere\tool\target",
-                r"Z:\nowhere\web\node_modules",
-            ]
-        );
+        // Built with join: \ on Windows, / elsewhere.
+        let expected: Vec<PathBuf> =
+            ["api/bin", "api/obj", "ml/.venv", "tool/target", "web/node_modules"].iter().map(|p| base.join(p.split('/').collect::<PathBuf>())).collect();
+        assert_eq!(paths, expected);
         // Not on the disk, so the age is unknown: not ticked.
         assert!(found.iter().all(|f| !f.target.safe));
         assert!(found.iter().all(|f| f.target.action == Action::Remove));
