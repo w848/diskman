@@ -17,6 +17,7 @@ use crate::scan;
 use crate::programs::{self, UNUSED_DAYS};
 use crate::size;
 use crate::types;
+use crate::words;
 
 const ACCENT: Color = Color::Rgb(0xf0, 0x7a, 0x3a);
 const DIR: Color = Color::Rgb(0x61, 0xaf, 0xef);
@@ -110,7 +111,7 @@ fn draw_drives(frame: &mut Frame, app: &mut App, title: Rect, summary: Rect, lis
     .highlight_symbol("▶ ");
     frame.render_stateful_widget(table, list, &mut app.drive_state);
     frame.render_widget(
-        keys_line(&[("Enter", "scan"), ("c", "dev caches"), ("w", "updates"), ("p", "programs"), ("r", "refresh"), ("?", "help"), ("q", "quit")]),
+        keys_line(&[("Enter", "scan"), ("c", "dev caches"), ("w", words::KEY_SYSTEM), ("p", words::KEY_PROGRAMS), ("r", "refresh"), ("?", "help"), ("q", "quit")]),
         keys,
     );
 }
@@ -221,13 +222,13 @@ fn draw_tree(frame: &mut Frame, app: &mut App, title: Rect, summary: Rect, list:
     frame.render_widget(
         keys_line(&[
             ("Enter", "open"),
-            ("d", "recycle"),
+            ("d", words::KEY_TRASH),
             ("s", "sort"),
             ("t", "types"),
             ("f", "dupes"),
             ("c", "caches"),
-            ("w", "updates"),
-            ("p", "programs"),
+            ("w", words::KEY_SYSTEM),
+            ("p", words::KEY_PROGRAMS),
             ("?", "help"),
         ]),
         keys,
@@ -319,8 +320,8 @@ fn draw_delete(frame: &mut Frame, items: &[Doomed], owners: &[Owner], permanent:
         ("Delete permanently?", "This can't be undone.", Color::Rgb(0xe0, 0x6c, 0x75))
     } else {
         (
-            "Move to the Recycle Bin?",
-            "The space comes back once the Recycle Bin is emptied.",
+            if cfg!(windows) { "Move to the Recycle Bin?" } else { "Move to the Trash?" },
+            if cfg!(windows) { "The space comes back once the Recycle Bin is emptied." } else { "The space comes back once the Trash is emptied." },
             Color::Rgb(0xe5, 0xc0, 0x7b),
         )
     };
@@ -356,7 +357,7 @@ fn draw_cleanup(frame: &mut Frame, app: &mut App, title: Rect, summary: Rect, li
     let scanned = app.root.is_some();
     let Some(cleanup) = &mut app.cleanup else { return };
     let dev = cleanup.kind == Kind::Dev;
-    frame.render_widget(title_line(if dev { "Developer caches" } else { "Windows Update files" }.into()), title);
+    frame.render_widget(title_line(if dev { "Developer caches" } else { words::SYSTEM_CLEANUP }.into()), title);
 
     let text = if cleanup.cleaning() {
         let current = cleanup.progress.current.lock().map(|c| c.clone()).unwrap_or_default();
@@ -380,7 +381,7 @@ fn draw_cleanup(frame: &mut Frame, app: &mut App, title: Rect, summary: Rect, li
         if cleanup.measuring() {
             spans.push(Span::from("   measuring...").fg(Color::Yellow));
         }
-        if !cleanup.elevated && !dev {
+        if cfg!(windows) && !cleanup.elevated && !dev {
             spans.push(Span::from("   not administrator: restart diskman as administrator to delete").fg(RED));
         }
         if dev && !scanned {
@@ -422,7 +423,7 @@ fn draw_cleanup(frame: &mut Frame, app: &mut App, title: Rect, summary: Rect, li
     frame.render_stateful_widget(table, list, &mut cleanup.state);
     if empty {
         let area = Rect { y: list.y + 2, height: 1, ..list };
-        let none = if dev { "No developer caches found" } else { "No Windows Update files to clean" };
+        let none = if dev { "No developer caches found" } else if cfg!(windows) { "No Windows Update files to clean" } else { "No system files to clean" };
         frame.render_widget(Paragraph::new(none).fg(DIM).alignment(Alignment::Center), area);
     }
 
@@ -431,7 +432,7 @@ fn draw_cleanup(frame: &mut Frame, app: &mut App, title: Rect, summary: Rect, li
             ("Space", "tick"),
             ("a", if dev { "suggested" } else { "all safe" }),
             ("D", "delete ticked"),
-            ("e", "explorer"),
+            ("e", words::KEY_FILES),
             ("r", "measure"),
             ("Esc", "back"),
         ]),
@@ -442,7 +443,7 @@ fn draw_cleanup(frame: &mut Frame, app: &mut App, title: Rect, summary: Rect, li
 fn draw_clean(frame: &mut Frame, app: &App) {
     let Some(cleanup) = &app.cleanup else { return };
     let dev = cleanup.kind == Kind::Dev;
-    let question = if dev { "Delete the ticked developer caches?" } else { "Delete the ticked Windows Update files?" };
+    let question = if dev { "Delete the ticked developer caches?" } else if cfg!(windows) { "Delete the ticked Windows Update files?" } else { "Delete the ticked system files?" };
     let mut text = vec![Line::from(question).bold(), Line::from("")];
     let ticked: Vec<_> = cleanup.ticked().collect();
     for item in ticked.iter().take(8) {
@@ -457,18 +458,27 @@ fn draw_clean(frame: &mut Frame, app: &App) {
         text.push(Line::from(format!("and {} more", ticked.len() - 8)).fg(DIR));
     }
     text.push(Line::from(""));
-    text.push(Line::from(format!("{} deleted permanently (not to the Recycle Bin).", size::format(cleanup.ticked_size()))).fg(DIM));
+    text.push(Line::from(format!("{} deleted permanently (not to the {}).", size::format(cleanup.ticked_size()), words::TRASH)).fg(DIM));
     if dev {
         text.push(Line::from("Package managers download them again, and builds make them again.").fg(DIM));
-    } else {
+    } else if cfg!(windows) {
         text.push(Line::from("Windows downloads updates again if it needs them.").fg(DIM));
+    } else {
+        text.push(Line::from("Caches and logs are made again; the yellow lines aren't.").fg(DIM));
     }
     if cleanup.dism_ticked() {
         text.push(Line::from("DISM cleans WinSxS the way Windows does; it can take 5 to 30 minutes.").fg(DIM));
     }
     if !dev && cleanup.ticked().any(|i| !i.target.safe) {
         text.push(Line::from(""));
-        text.push(Line::from("Windows.old ticked: you can no longer go back to the previous Windows.").fg(RED));
+        text.push(
+            Line::from(if cfg!(windows) {
+                "Windows.old ticked: you can no longer go back to the previous Windows."
+            } else {
+                "A yellow line is ticked: what's in it can't be made again."
+            })
+            .fg(RED),
+        );
     }
     text.push(Line::from(""));
     text.push(Line::from(vec![
@@ -489,18 +499,18 @@ fn draw_clean(frame: &mut Frame, app: &App) {
 }
 
 fn draw_programs(frame: &mut Frame, app: &mut App, title: Rect, summary: Rect, list: Rect, keys: Rect) {
-    frame.render_widget(title_line("Programs".into()), title);
+    frame.render_widget(title_line(words::PROGRAMS.into()), title);
     let Some(state) = &mut app.programs else { return };
     let now = std::time::SystemTime::now();
 
     let (unused, unused_size) = state.unused(now);
     let mut text = vec![
-        Span::from(format!("{} installed", size::counted(state.list.len() as u64, "program"))),
+        Span::from(format!("{} installed", size::counted(state.list.len() as u64, words::PROGRAM))),
         Span::from(format!("   {unused} not used in {UNUSED_DAYS}+ days ({})", size::format(unused_size))).bold().fg(YELLOW),
     ];
     if state.checking() {
         text.push(Span::from("   checking when each was last used...").fg(Color::Yellow));
-    } else if !state.elevated {
+    } else if cfg!(windows) && !state.elevated {
         text.push(Span::from("   as administrator, diskman sees more of what you run").fg(DIM));
     }
     frame.render_widget(Line::from(text), summary);
@@ -537,7 +547,7 @@ fn draw_programs(frame: &mut Frame, app: &mut App, title: Rect, summary: Rect, l
             Row::new([
                 Cell::from(header("Last used", programs::Sort::LastUsed)),
                 Cell::from(Line::from(size_header).alignment(Alignment::Right)),
-                Cell::from(header("Program", programs::Sort::Name)),
+                Cell::from(header(if cfg!(windows) { "Program" } else { "App" }, programs::Sort::Name)),
             ])
             .fg(DIM),
         )
@@ -547,14 +557,14 @@ fn draw_programs(frame: &mut Frame, app: &mut App, title: Rect, summary: Rect, l
     frame.render_stateful_widget(table, list, &mut state.state);
     if empty {
         let area = Rect { y: list.y + 2, height: 1, ..list };
-        frame.render_widget(Paragraph::new("No installed programs found").fg(DIM).alignment(Alignment::Center), area);
+        frame.render_widget(Paragraph::new(if cfg!(windows) { "No installed programs found" } else { "No apps found" }).fg(DIM).alignment(Alignment::Center), area);
     }
 
     frame.render_widget(
         keys_line(&[
-            ("Enter", "uninstall"),
+            ("Enter", if cfg!(windows) { "uninstall" } else { "move to Trash" }),
             ("x", "save list"),
-            ("e", "folder"),
+            ("e", if cfg!(windows) { "folder" } else { "finder" }),
             ("s", "sort"),
             ("r", "refresh"),
             ("Esc", "back"),
@@ -569,13 +579,18 @@ fn draw_uninstall(frame: &mut Frame, app: &App) {
     let last = program.last_used.map_or_else(|| "no record of use".into(), |t| format!("last used {}", programs::ago(t, now)));
     let size = program.size.map(|s| format!(", {}", size::format(s))).unwrap_or_default();
     let text = vec![
-        Line::from(format!("Uninstall {}?", program.name)).bold(),
+        Line::from(if cfg!(windows) { format!("Uninstall {}?", program.name) } else { format!("Move {} to the Trash?", program.name) }).bold(),
         Line::from(""),
         Line::from(format!("{last}{size}")).fg(DIR),
         Line::from(""),
         Line::from(program.uninstall.clone()).fg(DIM),
         Line::from(""),
-        Line::from("Its own uninstaller opens: follow its steps.").fg(DIM),
+        Line::from(if cfg!(windows) {
+            "Its own uninstaller opens: follow its steps."
+        } else {
+            "Its settings in ~/Library stay: delete them from a scan if you want."
+        })
+        .fg(DIM),
         Line::from(""),
         Line::from(vec![
             Span::from(" y ").fg(Color::Black).bg(YELLOW),
@@ -601,16 +616,16 @@ fn draw_help(frame: &mut Frame) {
         ("PgUp PgDn  Home End", "move faster"),
         ("Enter  →  l", "open the folder (or scan the drive)"),
         ("Backspace  ←  h", "back to the folder above"),
-        ("d  Delete", "move to the Recycle Bin"),
+        ("d  Delete", if cfg!(windows) { "move to the Recycle Bin" } else { "move to the Trash" }),
         ("D  Shift+Delete", "delete permanently"),
-        ("e", "show in Explorer"),
+        ("e", if cfg!(windows) { "show in Explorer" } else { "show in Finder" }),
         ("s", "sort by size / change since last scan / name"),
         ("r", "scan this folder again"),
         ("t", "space by file type in this folder"),
         ("f", "duplicate files in this folder"),
         ("c", "developer caches and old build folders"),
-        ("w", "Windows Update files safe to delete"),
-        ("p", "programs, least recently used first"),
+        ("w", if cfg!(windows) { "Windows Update files safe to delete" } else { "system caches, logs and leftovers" }),
+        ("p", if cfg!(windows) { "programs, least recently used first" } else { "apps, least recently used first" }),
         ("Esc", "stop a scan, or go back"),
         ("mouse", "click to select, double-click to open,"),
         ("", "right-click to go back, wheel to scroll"),
@@ -664,7 +679,7 @@ fn draw_types(frame: &mut Frame, app: &mut App, title: Rect, summary: Rect, list
             .row_highlight_style(Style::new().bg(SELECTED).add_modifier(Modifier::BOLD))
             .highlight_symbol("▶ ");
         frame.render_stateful_widget(table, list, &mut types.files_state);
-        frame.render_widget(keys_line(&[("e", "explorer"), ("d", "recycle"), ("D", "delete"), ("Esc", "back")]), keys);
+        frame.render_widget(keys_line(&[("e", words::KEY_FILES), ("d", words::KEY_TRASH), ("D", "delete"), ("Esc", "back")]), keys);
         return;
     }
 
@@ -799,7 +814,7 @@ fn draw_dupes(frame: &mut Frame, app: &mut App, title: Rect, summary: Rect, list
             ("a", "all but one"),
             ("d", "recycle ticked"),
             ("D", "delete ticked"),
-            ("e", "explorer"),
+            ("e", words::KEY_FILES),
             ("Esc", "back"),
         ]),
         keys,

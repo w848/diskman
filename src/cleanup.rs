@@ -46,6 +46,7 @@ pub struct Target {
 }
 
 /// The places on the Windows drive, those that are there.
+#[cfg(windows)]
 pub fn targets() -> Vec<Target> {
     let windows = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
     let drive = std::env::var("SystemDrive").map_or_else(|_| PathBuf::from(r"C:\"), |d| PathBuf::from(format!("{d}\\")));
@@ -79,6 +80,31 @@ pub fn targets() -> Vec<Target> {
     ];
     // Not readable without administrator rights still means it's there.
     all.into_iter().filter(|t| !matches!(t.path.try_exists(), Ok(false))).collect()
+}
+
+/// What macOS and Xcode make again on their own, and, unticked, what they
+/// don't: Xcode's archives, device backups, and the data of Docker once
+/// Docker is gone. All in the user's Library: no administrator needed.
+#[cfg(not(windows))]
+pub fn targets() -> Vec<Target> {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else { return Vec::new() };
+    let library = home.join("Library");
+    let xcode = library.join("Developer/Xcode");
+    let target = |label: &str, path: PathBuf, action, safe| Target { label: label.into(), path, action, safe };
+    let mut all = vec![
+        target("Logs", library.join("Logs"), Action::Empty, true),
+        target("Simulator caches (Xcode makes them again)", library.join("Developer/CoreSimulator/Caches"), Action::Empty, true),
+        target("iOS device support (downloaded again when a device connects)", xcode.join("iOS DeviceSupport"), Action::Empty, true),
+        target("watchOS device support (downloaded again when a watch connects)", xcode.join("watchOS DeviceSupport"), Action::Empty, true),
+        target("Xcode archives (your builds sent to the App Store)", xcode.join("Archives"), Action::Empty, false),
+        target("iPhone and iPad backups", library.join("Application Support/MobileSync/Backup"), Action::Empty, false),
+    ];
+    let installed = |app: &str| [PathBuf::from("/Applications"), home.join("Applications")].iter().any(|d| d.join(app).exists());
+    if !installed("Docker.app") {
+        all.push(target("Docker's images and volumes (Docker isn't installed)", library.join("Containers/com.docker.docker"), Action::Remove, false));
+        all.push(target("Docker's settings (Docker isn't installed)", library.join("Group Containers/group.com.docker"), Action::Remove, false));
+    }
+    all.into_iter().filter(|t| t.path.is_dir()).collect()
 }
 
 impl Item {
@@ -254,7 +280,7 @@ impl Cleanup {
 
     /// Why a clean can't start now, if it can't.
     pub fn cannot_clean(&self) -> Option<&'static str> {
-        if !self.elevated && self.kind == Kind::Updates {
+        if cfg!(windows) && !self.elevated && self.kind == Kind::Updates {
             Some("Run diskman as administrator to delete Windows Update files")
         } else if self.cleaning() {
             Some("Wait for the cleanup in progress to finish")

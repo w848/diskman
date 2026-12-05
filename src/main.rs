@@ -16,6 +16,7 @@ mod scan;
 mod size;
 mod types;
 mod ui;
+mod words;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -41,11 +42,22 @@ Options:
 
 In the app, press ? for the keys. After a scan: t shows the space by
 file type, f finds duplicate files, s sorts by what grew since the
-last scan. c cleans developer caches, w Windows Update files, and p
-lists the programs you don't use. Run as administrator to scan system
-folders and to clean Windows Update files.
+last scan. c cleans developer caches.
 "
 );
+
+#[cfg(windows)]
+const HELP_SYSTEM: &str = "\
+w cleans Windows Update files, and p lists the programs you don't use.
+Run as administrator to scan system folders and to clean Windows Update files.
+";
+
+#[cfg(not(windows))]
+const HELP_SYSTEM: &str = "\
+w cleans system caches, logs and leftovers, and p lists the apps you
+don't use. Give your terminal Full Disk Access (System Settings, Privacy
+& Security) to scan the folders macOS protects.
+";
 
 fn main() -> std::io::Result<()> {
     #[cfg(feature = "demo")]
@@ -55,7 +67,7 @@ fn main() -> std::io::Result<()> {
     }
     match std::env::args().nth(1).as_deref() {
         Some("-h" | "--help" | "/?") => {
-            print!("{HELP}");
+            print!("{HELP}{HELP_SYSTEM}");
             return Ok(());
         }
         Some("-V" | "--version") => {

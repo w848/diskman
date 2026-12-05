@@ -20,6 +20,7 @@ use crate::dupes::{self, Dupes};
 use crate::guard::{self, Owner};
 use crate::history::{self, History, Past};
 use crate::programs::{self, Programs};
+use crate::words;
 use crate::scan::{self, Node, Progress};
 use crate::size;
 use crate::types::{FileRef, Types};
@@ -292,7 +293,7 @@ impl App {
         };
         self.status = match (failed.first(), job.permanent) {
             (None, true) => format!("Deleted {what}: {} freed", size::format(freed)),
-            (None, false) => format!("Moved {what} ({}) to the Recycle Bin: empty it to get the space back", size::format(freed)),
+            (None, false) => format!("Moved {what} ({}) to the {}: empty it to get the space back", size::format(freed), words::TRASH),
             (Some(first), _) if job.items.len() == 1 => format!("Could not delete {first}"),
             (Some(first), _) => format!(
                 "Could not delete {} of {what} ({} freed). First: {first}",
@@ -480,8 +481,8 @@ impl App {
                 (Dialog::Delete { items, owners, .. }, KeyCode::Char('u')) => {
                     if let Some((name, command)) = uninstall_instead(items, owners) {
                         self.status = match programs::run_uninstaller(command) {
-                            Ok(()) => format!("The uninstaller of {name} is open: when it's done, press r to scan again"),
-                            Err(e) => format!("Could not start the uninstaller of {name}: {e}"),
+                            Ok(()) => uninstalled_text(name, "r to scan again"),
+                            Err(e) => format!("Could not {} {name}: {e}", if cfg!(windows) { "start the uninstaller of" } else { "move to the Trash" }),
                         };
                         self.dialog = None;
                     }
@@ -495,7 +496,7 @@ impl App {
                     self.dialog = None;
                     if let Some(cleanup) = &mut self.cleanup {
                         cleanup.clean();
-                        self.status = "Cleaning Windows Update files...".into();
+                        self.status = if cfg!(windows) { "Cleaning Windows Update files...".into() } else { "Cleaning system files...".into() };
                     }
                 }
                 (Dialog::Uninstall, KeyCode::Char('y') | KeyCode::Enter) => {
@@ -587,7 +588,7 @@ impl App {
                 if let Some(item) = cleanup.selected()
                     && let Err(e) = open_in_explorer(&item.target.path)
                 {
-                    self.status = format!("Could not open Explorer: {e}");
+                    self.status = format!("Could not open {}: {e}", words::FILES);
                 }
             }
             KeyCode::Esc | KeyCode::Backspace | KeyCode::Left | KeyCode::Char('h' | 'w' | 'c') => {
@@ -611,7 +612,7 @@ impl App {
             }
             KeyCode::Char('x') => {
                 if list.checking() {
-                    self.status = "Wait for the last use of each program to be checked".into();
+                    self.status = format!("Wait for the last use of each {} to be checked", words::PROGRAM);
                     return;
                 }
                 self.status = match programs::export(&list.list, std::time::SystemTime::now()) {
@@ -625,10 +626,10 @@ impl App {
             KeyCode::Char('e') => match list.selected().and_then(|p| p.folder.clone()) {
                 Some(folder) => {
                     if let Err(e) = open_in_explorer(&folder) {
-                        self.status = format!("Could not open Explorer: {e}");
+                        self.status = format!("Could not open {}: {e}", words::FILES);
                     }
                 }
-                None => self.status = "No folder known for this program".into(),
+                None => self.status = format!("No folder known for this {}", words::PROGRAM),
             },
             KeyCode::Char('s') => list.next_sort(),
             KeyCode::Char('r') => list.reload(),
@@ -667,7 +668,7 @@ impl App {
                 if let Some(file) = types.selected_file() {
                     let path = dupes::full_path(&self.root_path, file);
                     if let Err(e) = open_in_explorer(&path) {
-                        self.status = format!("Could not open Explorer: {e}");
+                        self.status = format!("Could not open {}: {e}", words::FILES);
                     }
                 }
             }
@@ -695,7 +696,7 @@ impl App {
                 if let Some(file) = dupes.selected_file() {
                     let path = dupes::full_path(&self.root_path, file);
                     if let Err(e) = open_in_explorer(&path) {
-                        self.status = format!("Could not open Explorer: {e}");
+                        self.status = format!("Could not open {}: {e}", words::FILES);
                     }
                 }
             }
@@ -719,8 +720,8 @@ impl App {
     fn uninstall_selected(&mut self) {
         let Some(program) = self.programs.as_ref().and_then(Programs::selected) else { return };
         self.status = match programs::run_uninstaller(&program.uninstall) {
-            Ok(()) => format!("The uninstaller of {} is open: when it's done, press r to refresh the list", program.name),
-            Err(e) => format!("Could not start the uninstaller of {}: {e}", program.name),
+            Ok(()) => uninstalled_text(&program.name, "r to refresh the list"),
+            Err(e) => format!("Could not {} {}: {e}", if cfg!(windows) { "start the uninstaller of" } else { "move to the Trash" }, program.name),
         };
     }
 
@@ -817,7 +818,7 @@ impl App {
             None => self.full_path(&self.path),
         };
         if let Err(e) = open_in_explorer(&target) {
-            self.status = format!("Could not open Explorer: {e}");
+            self.status = format!("Could not open {}: {e}", words::FILES);
         }
     }
 }
@@ -868,6 +869,15 @@ fn open_in_explorer(path: &Path) -> std::io::Result<()> {
     std::process::Command::new("xdg-open").arg(path.parent().unwrap_or(path)).spawn().map(drop)
 }
 
+/// What the status line says once an uninstall started (Windows) or is done (macOS).
+fn uninstalled_text(name: &str, then: &str) -> String {
+    if cfg!(windows) {
+        format!("The uninstaller of {name} is open: when it's done, press {then}")
+    } else {
+        format!("Moved {name} to the Trash: press {then}")
+    }
+}
+
 /// Made-up states for the README's demo GIF (`--features demo`): nothing here
 /// scans, deletes or reads the real system.
 #[cfg(feature = "demo")]
@@ -911,7 +921,7 @@ impl App {
         if let Some(root) = &mut self.root {
             scan::remove(root, &self.path, &name);
         }
-        self.status = format!("Moved {name} ({}) to the Recycle Bin: empty it to get the space back", size::format(size));
+        self.status = format!("Moved {name} ({}) to the {}: empty it to get the space back", size::format(size), words::TRASH);
         self.clamp_selection();
     }
 

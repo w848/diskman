@@ -191,7 +191,99 @@ fn installed() -> Vec<Program> {
     list
 }
 
-#[cfg(not(windows))]
+/// The apps in /Applications and ~/Applications (and one folder down, like
+/// "Utilities"). macOS's own apps live in /System/Applications: not listed.
+#[cfg(target_os = "macos")]
+fn installed() -> Vec<Program> {
+    let mut roots = vec![PathBuf::from("/Applications")];
+    if let Some(home) = std::env::var_os("HOME") {
+        roots.push(PathBuf::from(home).join("Applications"));
+    }
+    let mut apps = Vec::new();
+    for root in &roots {
+        find_apps(root, 0, &mut apps);
+    }
+    apps.par_iter()
+        .filter_map(|path| {
+            let info = spotlight(path);
+            // Safari is part of macOS, even in /Applications: it can't be removed.
+            if info.id == "com.apple.Safari" {
+                return None;
+            }
+            let name = path.file_stem()?.to_string_lossy().into_owned();
+            Some(Program {
+                name,
+                publisher: String::new(),
+                version: info.version,
+                installed: info.added,
+                size: None,
+                folder: None,
+                uninstall: path.display().to_string(),
+                quiet_uninstall: None,
+                location: Some(path.clone()),
+                icon: None,
+                last_used: info.last_used,
+            })
+        })
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn find_apps(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        // A link to an app counts where the app really is.
+        let Ok(kind) = entry.file_type() else { continue };
+        if !kind.is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("app")) {
+            out.push(path);
+        } else if depth == 0 {
+            find_apps(&path, 1, out);
+        }
+    }
+}
+
+/// What Spotlight knows of an app.
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct Spotlight {
+    id: String,
+    version: String,
+    added: Option<SystemTime>,
+    last_used: Option<SystemTime>,
+}
+
+/// One app at a time: for several, mdls leaves out those it can't find,
+/// and the values no longer line up.
+#[cfg(target_os = "macos")]
+fn spotlight(app: &Path) -> Spotlight {
+    // mdls gives the values by attribute name, A to Z, split by NUL.
+    let names = ["kMDItemCFBundleIdentifier", "kMDItemDateAdded", "kMDItemLastUsedDate", "kMDItemVersion"];
+    let mut command = std::process::Command::new("mdls");
+    command.arg("-raw");
+    for name in names {
+        command.args(["-name", name]);
+    }
+    let Ok(output) = command.arg(app).stderr(std::process::Stdio::null()).output() else { return Spotlight::default() };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let values: Vec<Option<&str>> = text.split('\0').map(|v| (v != "(null)" && !v.is_empty()).then_some(v)).collect();
+    if values.len() != names.len() {
+        return Spotlight::default();
+    }
+    // "2026-12-03 17:12:40 +0000": the day is enough.
+    let day = |v: Option<&str>| v.and_then(|v| parse_date(&v.get(..10)?.replace('-', "")));
+    Spotlight {
+        id: values[0].unwrap_or_default().to_owned(),
+        added: day(values[1]),
+        last_used: day(values[2]),
+        version: values[3].unwrap_or_default().to_owned(),
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn installed() -> Vec<Program> {
     Vec::new()
 }
@@ -258,7 +350,8 @@ fn check(mut list: Vec<Program>) -> Vec<Program> {
             }
         }
         exes.retain(|name| !helper(name));
-        program.last_used = usage.last_use(program, &exes);
+        // What Windows recorded, or what Spotlight already said on macOS.
+        program.last_used = usage.last_use(program, &exes).max(program.last_used);
     });
     list
 }
@@ -482,9 +575,15 @@ pub fn run_uninstaller(command: &str) -> Result<(), String> {
     }
 }
 
-#[cfg(not(windows))]
+/// On macOS an app goes with its bundle: to the Trash, from where it can come back.
+#[cfg(target_os = "macos")]
+pub fn run_uninstaller(command: &str) -> Result<(), String> {
+    trash::delete(command).map_err(|e| e.to_string())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn run_uninstaller(_command: &str) -> Result<(), String> {
-    Err("uninstalling is for Windows".into())
+    Err("uninstalling is for Windows and macOS".into())
 }
 
 /// Save the list, with the uninstall commands, as a CSV file in Documents.
